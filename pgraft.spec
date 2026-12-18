@@ -43,7 +43,7 @@ Features:
 
 %build
 # offline build from src/vendor (refreshed by update.sh), system Go toolchain
-export GOFLAGS=-mod=vendor GOPROXY=off GOTOOLCHAIN=local CGO_ENABLED=1
+export GOROOT=/usr/lib/golang GOFLAGS=-mod=vendor GOPROXY=off GOTOOLCHAIN=local CGO_ENABLED=1
 export GOCACHE=$PWD/.gocache GOPATH=$PWD/.gopath
 pushd src
 go build -buildmode=c-shared -o pgraft_go.so pgraft_go.go
