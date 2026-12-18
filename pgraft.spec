@@ -66,6 +66,7 @@ install -d -m 700 %buildroot%_sharedstatedir/%sname
 %changelog
 * Fri Dec 18 2026 antioff <nobody@altlinux.org> 1.0.0-alt2
 - p11 only; offline Go build from vendor (GOPROXY=off, GOTOOLCHAIN=local)
+- variants: postgresql17, postgresql18, postgresql18-1C, postgrespro-1c-18
 - own only pgraft files, not the whole PostgreSQL lib/share dirs
 - drop %%clean, %%post echo and manual library Requires
 
