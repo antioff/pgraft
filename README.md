@@ -3,12 +3,13 @@
 pgraft (github.com/pgElephant/pgraft): расширение PostgreSQL с консенсусом
 Raft (etcd-io/raft, на Go) для выбора лидера и защиты от split-brain;
 работает вместе с pgbalancer.
-Из одного репозитория собираются пакеты под три сервера PostgreSQL:
+Из одного репозитория собираются пакеты под четыре сервера PostgreSQL:
 
 | Вариант (`.gear/variants`) | Пакет | Сервер |
 |---|---|---|
 | `postgresql17` | `postgresql17-pgraft` | PostgreSQL 17 из p11 |
 | `postgresql18` | `postgresql18-pgraft` | PostgreSQL 18 из p11 |
+| `postgresql18-1C` | `postgresql18-1C-pgraft` | PostgreSQL 18 для 1С из p11 (postgresql18-1C) |
 | `postgrespro-1c-18` | `postgrespro-1c-18-pgraft` | Postgres Pro 1C 18 (repo.postgrespro.ru) |
 
 ## Что внутри

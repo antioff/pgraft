@@ -1,4 +1,4 @@
-# pgver: postgresql17, postgresql18, postgrespro-1c-18 (варианты в .gear/variants)
+# pgver: postgresql17, postgresql18, postgresql18-1C, postgrespro-1c-18 (варианты в .gear/variants)
 specsubst: pgver
 tar: v@version@:pgraft
 diff: v@version@:pgraft pgraft

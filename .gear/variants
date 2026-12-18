@@ -2,4 +2,5 @@
 # имя              specsubst                 apt.conf (~/apt/apt.conf.<имя>.x86_64)
 postgresql17       pgver=postgresql17
 postgresql18       pgver=postgresql18
+postgresql18-1C    pgver=postgresql18-1C
 postgrespro-1c-18  pgver=postgrespro-1c-18   p11-pgpro
