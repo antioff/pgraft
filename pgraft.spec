@@ -23,7 +23,7 @@ BuildRequires:  golang
 BuildRequires:  libjson-c-devel
 BuildRequires:  %([ %PG_PRO -eq 1 ] && echo "%PG_VER-devel" || echo "%PG_VER-server-devel")
 
-Requires:       %([ %PG_PRO -eq 1 ] && echo "%PG_VER" || echo "%PG_VER-server")
+Requires:       %PG_VER-server
 
 %description
 pgraft is a PostgreSQL extension implementing Raft consensus for automatic
