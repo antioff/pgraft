@@ -34,6 +34,7 @@ git add -A
 git commit -m "Update Vendor $TAG"
 gear-create-tag -n "postgrespro-1c-18" -s pgver=postgrespro-1c-18
 gear-create-tag -n "postgresql17" -s pgver=postgresql17
+gear-create-tag -n "postgresql18" -s pgver=postgresql18
 git push
 git push origin --tags
 
