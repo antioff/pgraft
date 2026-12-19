@@ -32,22 +32,22 @@ Raft (etcd-io/raft, на Go) для выбора лидера и защиты о
 ## Сборка и выкладка
 
 ```bash
-~/claude-desktop/git/RPM/build-gear.sh pgraft
-VARIANTS="postgresql18" ~/claude-desktop/git/RPM/build-gear.sh pgraft   # только один вариант
+~/aflinux/git/RPM/build-gear.sh pgraft
+VARIANTS="postgresql18" ~/aflinux/git/RPM/build-gear.sh pgraft   # только один вариант
 ```
 
 Для каждого варианта `build-gear.sh` ставит на HEAD тег
 `<вариант>-<Version>-<Release>` (`gear-create-tag -s pgver=...`), собирает
 его в hasher `~/hasher_p11` и кладёт rpm в
-`~/claude-desktop/repo/x86_64/RPMS.aflinux`, src.rpm в
-`~/claude-desktop/repo/srpm`. Вариант Postgres Pro собирается с
+`~/aflinux/repo/x86_64/RPMS.aflinux`, src.rpm в
+`~/aflinux/repo/srpm`. Вариант Postgres Pro собирается с
 `~/apt/apt.conf.p11-pgpro.x86_64` (p11 + repo.postgrespro.ru/1c/1c-18). Если
 тег варианта уже стоит на другом коммите, поднимите `Release`.
 
 Вручную один вариант:
 
 ```bash
-cd ~/claude-desktop/git/RPM/pgraft
+cd ~/aflinux/git/RPM/pgraft
 gear-create-tag -n postgresql18-1.0.0-alt2 -s pgver=postgresql18
 gear -t postgresql18-1.0.0-alt2 --hasher -- hsh --apt-config=$HOME/apt/apt.conf.p11.x86_64 --no-sisyphus-check ~/hasher_p11
 ```
@@ -60,7 +60,7 @@ gear -t postgresql18-1.0.0-alt2 --hasher -- hsh --apt-config=$HOME/apt/apt.conf.
 ### Скриптом
 
 ```bash
-cd ~/claude-desktop/git/RPM/pgraft
+cd ~/aflinux/git/RPM/pgraft
 ./update-sources.sh            # самый новый тег v* апстрима
 ./update-sources.sh -r v2.0    # конкретный тег (или ветка)
 ./update-sources.sh -c         # то же + gear-commit, сборка всех вариантов и выкладка
