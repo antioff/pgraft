@@ -3,75 +3,107 @@
 
 This guide covers common cluster operations and management tasks for **pgraft**.
 
-## Adding Nodes
+## Forming the Initial Cluster
+
+The initial members are not added with SQL. Every node lists all the
+initial members in `pgraft.initial_cluster` and sets
+`pgraft.initial_cluster_state = 'new'`; when the servers start, the
+pgraft background workers form the cluster and elect a leader. See the
+[Quick Start](../getting-started/quick-start.md).
+
+`shared_preload_libraries = 'pgraft'` is mandatory. Raft runs only in
+the background worker. `pgraft.init()` is kept for compatibility: it
+does not start raft, and only reports whether the worker has
+initialized it.
+
+## Adding a Node
+
+Use this procedure to add a member to a cluster that is already
+running.
 
 ### Prerequisites
 
-Before adding a node:
-
-1. **Node is configured** with matching `cluster_id`
-2. **PostgreSQL is running** on the new node
-3. **pgraft extension is created** and initialized
-4. **Network connectivity** exists between nodes
-5. **You are on the leader node**
+1. The new node has pgraft [installed](../getting-started/installation.md).
+2. It uses the same `pgraft.initial_cluster_token` as the cluster.
+3. The leader and the new node can reach each other's raft peer ports.
+4. The cluster has a leader, and you can connect to it.
 
 ### Step-by-Step
 
-**1. Prepare the new node:**
+**1. Configure the new node** (node4 at 192.168.1.14 in this example).
+Its `pgraft.initial_cluster` lists the current members in their
+existing order followed by the new member at the end, and
+`pgraft.initial_cluster_state` is `existing`:
 
-```bash
-# On the new node (e.g., Node 4)
-# Edit postgresql.conf
-cat >> $PGDATA/postgresql.conf <<EOF
+```ini
 shared_preload_libraries = 'pgraft'
-pgraft.cluster_id = 'production-cluster'  # Must match existing cluster
-pgraft.node_id = 4                        # Unique ID
-pgraft.address = '192.168.1.14'
-pgraft.port = 7004
-pgraft.data_dir = '/var/lib/postgresql/pgraft'
-EOF
-
-# Restart PostgreSQL
-pg_ctl restart -D $PGDATA
-
-# Initialize pgraft
-psql -c "CREATE EXTENSION pgraft;"
-psql -c "SELECT pgraft_init();"
+pgraft.name = 'node4'
+pgraft.initial_cluster = 'node1=http://192.168.1.11:7001,node2=http://192.168.1.12:7001,node3=http://192.168.1.13:7001,node4=http://192.168.1.14:7001'
+pgraft.listen_peer_urls = 'http://192.168.1.14:7001'
+pgraft.initial_advertise_peer_urls = 'http://192.168.1.14:7001'
+pgraft.listen_client_urls = 'http://192.168.1.14:2379'
+pgraft.advertise_client_urls = 'http://192.168.1.14:2379'
+pgraft.initial_cluster_state = 'existing'
+pgraft.initial_cluster_token = 'production-cluster'   # Must match the cluster
+pgraft.data_dir = '/var/lib/pgraft'                   # Must be empty
 ```
 
-**2. Add node from leader:**
+The new node's raft ID is its position in that list, 4 here.
+
+**2. Add the node on the leader:**
 
 ```sql
--- On the current leader
--- First, verify you are the leader
-SELECT pgraft_is_leader();
+-- Confirm this node is the leader
+SELECT pgraft.is_leader();
 -- Should return: t
 
--- Add the new node
-SELECT pgraft_add_node(4, '192.168.1.14', 7004);
+-- Raft ID, host and raft peer port of the new node
+-- (the peer port, not the PostgreSQL port)
+SELECT pgraft.add_node(4, '192.168.1.14', 7001);
 -- Should return: t
-
--- Verify node was added
-SELECT * FROM pgraft_get_nodes();
 ```
 
-**3. Verify on all nodes:**
+`pgraft.add_node()` waits until the membership change has been
+applied before it returns. It returns `NULL` if that takes longer than
+30 seconds; check `pgraft.command_status` and retry, which is safe because
+adding an existing member succeeds.
+
+**3. Start PostgreSQL on the new node**, and create the extension there
+if its database does not have it yet:
 
 ```bash
-# Check on all nodes that they see the new node
-for port in 5432 5433 5434; do
-    echo "Node on port $port:"
-    psql -p $port -c "SELECT * FROM pgraft_get_nodes();"
+pg_ctl start -D $PGDATA
+psql -c "CREATE EXTENSION IF NOT EXISTS pgraft;"
+```
+
+The new node joins as a follower and receives the raft log from the
+leader.
+
+**4. Verify on all nodes:**
+
+```bash
+for host in 192.168.1.11 192.168.1.12 192.168.1.13 192.168.1.14; do
+    echo "Node $host:"
+    psql -h $host -c "SELECT * FROM pgraft.get_nodes();"
 done
 ```
 
+**5. Keep the configuration consistent.** On the existing nodes, append
+the new member to the end of `pgraft.initial_cluster` so that the list
+is the same everywhere. Appending changes no existing member's ID. Never
+reorder the list or insert a member in the middle: that changes the IDs
+of the members after it.
+
 ### Important Notes
 
-!!! warning "Leader Only"
-    Nodes can ONLY be added from the leader. Attempting to add from a follower will fail with: "Cannot add node - this node is not the leader"
+!!! warning "Leader only, one at a time"
+    Run `pgraft.add_node()` and `pgraft.remove_node()` on the leader only;
+    on a follower they fail. Make one membership change at a time, and
+    wait for each to complete before starting the next.
 
 !!! info "Automatic Replication"
-    When you add a node on the leader, the configuration change automatically replicates to ALL nodes in the cluster. You do not need to run the command on each node.
+    The membership change is replicated to all nodes by raft. You do not
+    need to run the command on each node.
 
 ## Removing Nodes
 
@@ -86,17 +118,17 @@ done
 **1. Identify the node to remove:**
 
 ```sql
-SELECT * FROM pgraft_get_nodes();
+SELECT * FROM pgraft.get_nodes();
 ```
 
 **2. Remove from cluster (on leader):**
 
 ```sql
 -- Verify you are the leader
-SELECT pgraft_is_leader();
+SELECT pgraft.is_leader();
 
 -- Remove the node
-SELECT pgraft_remove_node(4);
+SELECT pgraft.remove_node(4);
 -- Should return: t
 ```
 
@@ -111,7 +143,7 @@ pg_ctl stop -D $PGDATA
 
 ```sql
 -- On any remaining node
-SELECT * FROM pgraft_get_nodes();
+SELECT * FROM pgraft.get_nodes();
 -- Node 4 should not appear
 ```
 
@@ -128,20 +160,20 @@ Elections occur when:
 
 - Cluster starts (initial election)
 - Current leader fails
-- Network partition isolates leader
+- Network partition isolates leader (the isolated leader steps down by itself after one election timeout without contact with a majority)
 - Leader explicitly steps down (future feature)
 
 ### Monitoring Elections
 
 ```sql
 -- Check current term (increases on each election)
-SELECT pgraft_get_term();
+SELECT pgraft.get_term();
 
 -- Check who is leader
-SELECT pgraft_get_leader();
+SELECT pgraft.get_leader();
 
 -- Check if this node is leader
-SELECT pgraft_is_leader();
+SELECT pgraft.is_leader();
 ```
 
 ### Election Timeline
@@ -162,7 +194,7 @@ T+2.5s: New leader sends first heartbeat
 
 ```sql
 -- Check worker status on all nodes
-SELECT pgraft_get_worker_state();
+SELECT pgraft.get_worker_state();
 
 -- Check network connectivity
 -- Ensure majority of nodes can communicate
@@ -172,7 +204,7 @@ SELECT pgraft_get_worker_state();
 
 ```sql
 -- Check term (if increasing rapidly)
-SELECT pgraft_get_term();
+SELECT pgraft.get_term();
 
 -- Possible causes:
 -- 1. Network instability
@@ -184,30 +216,20 @@ SELECT pgraft_get_term();
 
 ### Updating GUC Parameters
 
-Most pgraft parameters require a PostgreSQL restart:
+Almost every pgraft parameter has context `postmaster` and takes effect
+only after a restart:
 
 ```bash
-# Edit postgresql.conf
-vim $PGDATA/postgresql.conf
-
-# Change parameters (e.g., election timeout)
-pgraft.election_timeout = 2000
-
-# Restart PostgreSQL
+# Edit postgresql.conf, then
 pg_ctl restart -D $PGDATA
 ```
 
-### Dynamic Parameters
-
-Some parameters can be changed without restart (if supported):
-
-```bash
-# Reload configuration
-pg_ctl reload -D $PGDATA
-```
-
-!!! warning "Restart Required"
-    Currently, most pgraft parameters require a full restart because the extension is loaded via `shared_preload_libraries`.
+`pgraft.election_timeout`, `pgraft.heartbeat_interval` and
+`pgraft.snapshot_count` can be changed with a reload without error, but
+pgraft reads them only when the background worker starts, so they too
+take effect only after a restart. Change raft timing on every node, one
+node at a time. See the [Configuration](configuration.md) reference for
+the context of each parameter.
 
 ## Cluster Maintenance
 
@@ -219,7 +241,7 @@ For maintenance requiring node restarts:
 
 ```bash
 # Identify followers
-psql -c "SELECT node_id, pgraft_is_leader() FROM pgraft_get_nodes();"
+psql -c "SELECT node_id, pgraft.is_leader() FROM pgraft.get_nodes();"
 
 # Restart followers one at a time
 # Wait for each to rejoin before restarting next
@@ -233,7 +255,7 @@ psql -c "SELECT node_id, pgraft_is_leader() FROM pgraft_get_nodes();"
 pg_ctl restart -D $PGDATA
 
 # Verify new leader elected
-psql -c "SELECT pgraft_get_leader();"
+psql -c "SELECT pgraft.get_leader();"
 ```
 
 ### Backup and Restore
@@ -282,20 +304,20 @@ pg_ctl start -D $PGDATA
 **Steps:**
 
 ```bash
-# 1. Prepare nodes 4 and 5
-# Configure and start them (see "Adding Nodes" above)
+# 1. Configure nodes 4 and 5 with initial_cluster_state = 'existing'
+#    (see "Adding a Node" above)
 
-# 2. From leader, add node 4
-psql -c "SELECT pgraft_add_node(4, '192.168.1.14', 7004);"
+# 2. From the leader, add node 4, then start it
+psql -c "SELECT pgraft.add_node(4, '192.168.1.14', 7001);"
 
-# 3. Wait for node 4 to sync
-sleep 5
+# 3. Wait for node 4 to catch up (compare log_get_stats() on the leader
+#    and on node 4)
 
-# 4. Add node 5
-psql -c "SELECT pgraft_add_node(5, '192.168.1.15', 7005);"
+# 4. Add node 5, then start it
+psql -c "SELECT pgraft.add_node(5, '192.168.1.15', 7001);"
 
 # 5. Verify all 5 nodes
-psql -c "SELECT * FROM pgraft_get_nodes();"
+psql -c "SELECT * FROM pgraft.get_nodes();"
 ```
 
 ## Cluster Reduction
@@ -309,30 +331,32 @@ psql -c "SELECT * FROM pgraft_get_nodes();"
 
 ```bash
 # 1. From leader, remove node 5
-psql -c "SELECT pgraft_remove_node(5);"
+psql -c "SELECT pgraft.remove_node(5);"
 
 # 2. Shutdown node 5
 ssh node5 "pg_ctl stop -D $PGDATA"
 
 # 3. Remove node 4
-psql -c "SELECT pgraft_remove_node(4);"
+psql -c "SELECT pgraft.remove_node(4);"
 
 # 4. Shutdown node 4
 ssh node4 "pg_ctl stop -D $PGDATA"
 
 # 5. Verify 3 nodes remain
-psql -c "SELECT * FROM pgraft_get_nodes();"
+psql -c "SELECT * FROM pgraft.get_nodes();"
 ```
 
 ## Log Management
 
 ### Log Compaction
 
-pgraft automatically compacts logs based on configuration:
+pgraft takes a snapshot and compacts the raft log automatically every
+`pgraft.snapshot_count` applied entries (default 10000), keeping the
+most recent 1000 entries so that a follower that is slightly behind
+can catch up without a full snapshot:
 
 ```ini
-pgraft.snapshot_interval = 10000      # Create snapshot every 10k entries
-pgraft.max_log_entries = 1000         # Compact when exceeds threshold
+pgraft.snapshot_count = 10000
 ```
 
 ### Manual Snapshot
@@ -342,7 +366,7 @@ Currently automatic only. Future versions may support manual snapshots.
 ### Viewing Log Statistics
 
 ```sql
-SELECT * FROM pgraft_log_get_stats();
+SELECT * FROM pgraft.log_get_stats();
 ```
 
 Output:
@@ -358,10 +382,10 @@ Output:
 
 ```sql
 -- Monitor replication to new node
-SELECT * FROM pgraft_log_get_replication_status();
+SELECT * FROM pgraft.log_get_replication_status();
 
 -- Check if new node caught up
-SELECT * FROM pgraft_log_get_stats();
+SELECT * FROM pgraft.log_get_stats();
 ```
 
 ### During Maintenance
@@ -369,10 +393,10 @@ SELECT * FROM pgraft_log_get_stats();
 ```sql
 -- Monitor cluster health
 SELECT 
-    pgraft_get_leader() as leader,
-    pgraft_get_term() as term,
+    pgraft.get_leader() as leader,
+    pgraft.get_term() as term,
     COUNT(*) as num_nodes
-FROM pgraft_get_nodes();
+FROM pgraft.get_nodes();
 ```
 
 ## Best Practices
@@ -416,11 +440,17 @@ pgraft prevents split-brain, but you can verify:
 ```bash
 # During partition, check both sides
 # Only one side will have a leader
-psql -h partition1_node -c "SELECT pgraft_is_leader();"
-psql -h partition2_node -c "SELECT pgraft_is_leader();"
+psql -h partition1_node -c "SELECT pgraft.is_leader();"
+psql -h partition2_node -c "SELECT pgraft.is_leader();"
 
 # Only one will return 't'
 ```
+
+A leader cut off on the minority side does not keep calling itself leader. Once
+an election timeout (`pgraft.election_timeout`) passes without contact with a
+majority it steps down, and from then on `pgraft.is_leader()` returns `f` there
+and `pgraft.get_leader()` reports no leader. Allow for that delay when checking
+straight after creating the partition.
 
 ### Complete Cluster Failure
 
@@ -432,17 +462,18 @@ If all nodes crash:
 4. **Verify leader elected**
 
 ```sql
-SELECT pgraft_get_leader();
+SELECT pgraft.get_leader();
 ```
 
 ## Summary
 
 Key operations:
 
-- **Add node**: `pgraft_add_node()` on leader
-- **Remove node**: `pgraft_remove_node()` on leader
-- **Monitor**: `pgraft_get_cluster_status()`, `pgraft_get_nodes()`
-- **Verify leader**: `pgraft_is_leader()`, `pgraft_get_leader()`
+- **Form the cluster**: `pgraft.initial_cluster` in `postgresql.conf` on every node
+- **Add node to a running cluster**: `pgraft.add_node()` on leader
+- **Remove node**: `pgraft.remove_node()` on leader
+- **Monitor**: `pgraft.get_cluster_status()`, `pgraft.get_nodes()`
+- **Verify leader**: `pgraft.is_leader()`, `pgraft.get_leader()`
 
-Remember: All configuration changes happen on the leader and automatically replicate to followers!
+Remember: membership changes after the initial setup happen on the leader and are replicated to the followers automatically.
 

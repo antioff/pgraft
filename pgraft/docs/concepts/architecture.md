@@ -79,22 +79,16 @@ sequenceDiagram
     participant N2 as Node 2
     participant N3 as Node 3
     
-    U->>N1: SELECT pgraft_init()
-    N1->>N1: Start background worker
-    N1->>N1: Initialize Raft node
-    N1->>N1: Start network server
-    
-    U->>N2: SELECT pgraft_add_node('node2:5433')
-    N1->>N2: Connect to node 2
-    N2->>N2: Start background worker
-    N2->>N2: Join cluster
-    
-    U->>N3: SELECT pgraft_add_node('node3:5433')
-    N1->>N3: Connect to node 3
-    N3->>N3: Start background worker
-    N3->>N3: Join cluster
-    
-    Note over N1,N3: Cluster formed with 3 nodes
+    U->>N1: Start PostgreSQL (pgraft preloaded)
+    U->>N2: Start PostgreSQL (pgraft preloaded)
+    U->>N3: Start PostgreSQL (pgraft preloaded)
+    N1->>N1: Worker reads initial_cluster, starts raft
+    N2->>N2: Worker reads initial_cluster, starts raft
+    N3->>N3: Worker reads initial_cluster, starts raft
+    N1->>N2: Peer handshake (initial_cluster_token)
+    N1->>N3: Peer handshake (initial_cluster_token)
+    N2->>N3: Peer handshake (initial_cluster_token)
+    Note over N1,N3: Election; cluster formed with 3 nodes
 ```
 
 ### 2. Leader Election Process
@@ -257,20 +251,22 @@ Node Down → Node Restarts → Joins Cluster → Catches Up Log → Active Part
 
 ## Configuration Parameters
 
-### 1. Network Settings
-- `pgraft.listen_address`: IP address to bind
-- `pgraft.listen_port`: Port for Raft communication
-- `pgraft.peer_timeout`: Network timeout for peer connections
+### 1. Membership and Network Settings
+- `pgraft.name`: This member's name
+- `pgraft.initial_cluster`: All members as `name=http://host:port`; a member's raft ID is its position in this list
+- `pgraft.listen_peer_urls`: Host and port the raft peer listener binds to
+- `pgraft.initial_cluster_token`: Shared token that peers use to authenticate each other
 
 ### 2. Raft Parameters
-- `pgraft.heartbeat_interval`: Heartbeat frequency (ms)
-- `pgraft.election_timeout`: Election timeout range (ms)
-- `pgraft.max_log_entries`: Maximum log entries per batch
+- `pgraft.heartbeat_interval`: Heartbeat frequency (ms, in 100 ms ticks)
+- `pgraft.election_timeout`: Election timeout (ms, in 100 ms ticks)
+- `pgraft.snapshot_count`: Applied entries between snapshots
 
-### 3. Operational Settings
-- `pgraft.cluster_name`: Unique cluster identifier
-- `pgraft.debug_enabled`: Enable debug logging
-- `pgraft.health_period_ms`: Health check frequency
+### 3. Storage
+- `pgraft.data_dir`: Directory for this node's raft state
+
+See the [Configuration](../user-guide/configuration.md) reference for
+every parameter.
 
 ## Monitoring and Observability
 

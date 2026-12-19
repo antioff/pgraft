@@ -5,8 +5,13 @@ MODULE_big = pgraft
 OBJS = src/pgraft.o src/pgraft_core.o src/pgraft_go.o src/pgraft_state.o src/pgraft_log.o src/pgraft_kv.o src/pgraft_kv_sql.o src/pgraft_sql.o src/pgraft_guc.o src/pgraft_util.o src/pgraft_apply.o src/pgraft_go_callbacks.o src/pgraft_json.o
 
 EXTENSION = pgraft
-DATA = pgraft--1.0.sql
+DATA = pgraft--2.0.sql pgraft--1.0--2.0.sql
 PGFILEDESC = "pgraft - PostgreSQL extension with etcd-io/raft integration"
+
+# Regression tests, run with "make installcheck" against a server that has
+# pgraft in shared_preload_libraries.  test/README.md has the details.
+REGRESS = pgraft_objects pgraft_nulls pgraft_privileges pgraft_views
+REGRESS_OPTS = --inputdir=test --outputdir=test
 
 # PostgreSQL configuration
 # Use pg_config from PATH, can be overridden: make PG_CONFIG=/path/to/pg_config
@@ -70,11 +75,15 @@ else
     GO_LDFLAGS = '-w -s'
 endif
 
-# Build Go Raft library with platform-specific flags
-$(GO_RAFT_LIB): src/pgraft_go.go src/go.mod
-	cd src && go mod tidy
+# Build Go Raft library with platform-specific flags.  -mod=readonly makes
+# the build use src/go.mod and src/go.sum exactly as committed: it never
+# rewrites them and fails instead of silently resolving new versions.  The
+# modules themselves come from the Go module cache, or from GOPROXY when the
+# cache is empty; for an offline build, run "cd src && go mod download"
+# beforehand while network access is available.
+$(GO_RAFT_LIB): src/pgraft_go.go src/go.mod src/go.sum
 	cd src && CGO_ENABLED=1 CGO_CFLAGS="-O2 -g -fPIC" CGO_LDFLAGS="-shared -fPIC" \
-		go build -buildmode=c-shared -trimpath -o pgraft_go.$(GO_RAFT_EXT) pgraft_go.go
+		go build -mod=readonly -buildmode=c-shared -trimpath -o pgraft_go.$(GO_RAFT_EXT) pgraft_go.go
 
 # Dependencies
 $(OBJS): $(GO_RAFT_LIB)
@@ -93,7 +102,8 @@ DESTDIR ?=
 # Install targets
 install: all install-go-lib
 
-install-go-lib: $(GO_RAFT_LIB)
+# PGXS must create the destination before this parallel install rule runs.
+install-go-lib: $(GO_RAFT_LIB) | installdirs
 	$(INSTALL_SHLIB) $(GO_RAFT_LIB) '$(DESTDIR)$(pkglibdir)/pgraft_go.$(GO_RAFT_EXT)'
 
 # Development flags
@@ -103,9 +113,10 @@ else
     CFLAGS += -O2 -DNDEBUG
 endif
 
-# Test target
-test: all
-	@echo "Running pgraft tests..."
-	@echo "Tests would go here"
+# PGXS removes its own files, but the Go library is installed separately.
+uninstall: uninstall-go-lib
 
-.PHONY: clean install test
+uninstall-go-lib:
+	$(RM) '$(DESTDIR)$(pkglibdir)/$(notdir $(GO_RAFT_LIB))'
+
+.PHONY: clean clean-extra install install-go-lib uninstall-go-lib

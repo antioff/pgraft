@@ -26,6 +26,14 @@ Production-tested recommendations for configuration, deployment, and maintenance
 
 [Best Practices](best-practices.md){ .md-button }
 
+### Behaviour and Limits
+
+What operators must plan for: mandatory preloading, how node IDs are
+assigned, where raft state lives, timing, worker restarts, network
+security, and the key/value store's limits.
+
+[Behaviour and Limits](limits.md){ .md-button }
+
 ## Quick Reference
 
 ### Health Checks
@@ -33,33 +41,33 @@ Production-tested recommendations for configuration, deployment, and maintenance
 **Quick health check:**
 ```sql
 SELECT 
-    pgraft_is_leader() as is_leader,
-    pgraft_get_term() as term,
-    pgraft_get_leader() as leader_id,
-    pgraft_get_worker_state() as worker;
+    pgraft.is_leader() as is_leader,
+    pgraft.get_term() as term,
+    pgraft.get_leader() as leader_id,
+    pgraft.get_worker_state() as worker;
 ```
 
 **Detailed status:**
 ```sql
-SELECT * FROM pgraft_get_cluster_status();
-SELECT * FROM pgraft_get_nodes();
-SELECT * FROM pgraft_log_get_stats();
+SELECT * FROM pgraft.get_cluster_status();
+SELECT * FROM pgraft.get_nodes();
+SELECT * FROM pgraft.log_get_stats();
 ```
 
 ### Common Issues
 
 | Issue | Quick Check | Solution |
 |-------|-------------|----------|
-| Worker not running | `SELECT pgraft_get_worker_state();` | Check `shared_preload_libraries`, restart PostgreSQL |
-| No leader elected | `SELECT pgraft_get_leader();` | Wait 10 seconds, check network connectivity |
-| Cannot add node | `SELECT pgraft_is_leader();` | Run on leader node only |
-| Frequent elections | `SELECT pgraft_get_term();` | Increase election timeout, check network |
+| Worker not running | `SELECT pgraft.get_worker_state();` | Check `shared_preload_libraries`, restart PostgreSQL |
+| No leader elected | `SELECT pgraft.get_leader();` | Wait 10 seconds, check network connectivity |
+| Cannot add node | `SELECT pgraft.is_leader();` | Run on leader node only |
+| Frequent elections | `SELECT pgraft.get_term();` | Increase election timeout, check network |
 
 ### Key Metrics to Monitor
 
 **Critical (alert if failing):**
-- Leader exists: `pgraft_get_leader() > 0`
-- Worker running: `pgraft_get_worker_state() = 'RUNNING'`
+- Leader exists: `pgraft.get_leader() > 0`
+- Worker running: `pgraft.get_worker_state() = 'RUNNING'`
 - Node reachable: Network connectivity
 
 **Important (monitor trends):**
@@ -80,13 +88,17 @@ SELECT * FROM pgraft_log_get_stats();
 1. Restore nodes from backup
 2. Start all PostgreSQL instances
 3. Wait 10 seconds for election
-4. Verify leader elected: `SELECT pgraft_get_leader();`
+4. Verify leader elected: `SELECT pgraft.get_leader();`
 
 ## Production Checklist
 
 ### Before Deployment
 
-- [ ] Cluster size is odd (3, 5, or 7 nodes)
+- [ ] `shared_preload_libraries = 'pgraft'` on every node
+- [ ] `pgraft.data_dir` set to an absolute path outside the PostgreSQL data directory, owned by postgres, on durable storage
+- [ ] `pgraft.initial_cluster` and `pgraft.initial_cluster_token` identical on every node
+- [ ] Raft peer port reachable only from the cluster's nodes
+- [ ] Cluster size is odd (3, 5, or 7 nodes; at most 10)
 - [ ] Nodes distributed across availability zones
 - [ ] Election timeout tuned for network latency
 - [ ] Monitoring and alerting configured
@@ -124,21 +136,17 @@ SELECT * FROM pgraft_log_get_stats();
 
 pgraft provides SQL functions for monitoring:
 
-- `pgraft_get_cluster_status()` - Overall cluster state
-- `pgraft_get_nodes()` - All cluster members
-- `pgraft_log_get_stats()` - Log statistics
-- `pgraft_get_worker_state()` - Background worker status
-- `pgraft_is_leader()` - Leadership status
+- `pgraft.get_cluster_status()` - Overall cluster state
+- `pgraft.get_nodes()` - All cluster members
+- `pgraft.log_get_stats()` - Log statistics
+- `pgraft.get_worker_state()` - Background worker status
+- `pgraft.is_leader()` - Leadership status
 
 ### External Monitoring
 
-**Prometheus (if enabled):**
-```ini
-pgraft.metrics_enabled = true
-pgraft.metrics_port = 9100
-```
-
-Metrics available at `http://node:9100/metrics`
+pgraft does not expose a metrics endpoint. To feed an external system
+such as Prometheus, poll the SQL functions and views above, for example
+with a SQL exporter.
 
 **PostgreSQL Logs:**
 ```bash
@@ -150,7 +158,7 @@ tail -f $PGDATA/log/postgresql-*.log | grep pgraft:
 #!/bin/bash
 # Check cluster health every 60 seconds
 while true; do
-    psql -c "SELECT * FROM pgraft_get_cluster_status();"
+    psql -c "SELECT * FROM pgraft.get_cluster_status();"
     sleep 60
 done
 ```
@@ -177,16 +185,11 @@ pgraft.election_timeout = 5000  # 5 seconds
 pgraft.heartbeat_interval = 500 # 500ms
 ```
 
-### Throughput Optimization
+### Snapshot Frequency
 
 ```ini
-# Larger batches for higher throughput
-pgraft.batch_size = 200
-pgraft.max_batch_delay = 20
-
-# More frequent snapshots for faster recovery
-pgraft.snapshot_interval = 5000
-pgraft.max_log_entries = 500
+# More frequent snapshots keep the raft log shorter (takes effect at restart)
+pgraft.snapshot_count = 5000
 ```
 
 ## Security
@@ -195,11 +198,16 @@ pgraft.max_log_entries = 500
 
 - Use private networks or VPN for inter-node communication
 - Configure firewalls to allow only necessary ports
-- Consider enabling TLS (when available)
+- pgraft does not implement TLS; raft traffic is unencrypted, and the
+  `pgraft.*` TLS settings are accepted but ignored
 
 ### Access Control
 
-- pgraft functions require superuser privileges
+- Read-only pgraft functions and the etcd-compatible views are granted
+  to `PUBLIC`; functions that change cluster or key/value state are
+  revoked from `PUBLIC` and can be granted to chosen roles (see
+  [Privileges](../user-guide/sql-functions.md#privileges))
+- Other roles also need `USAGE` on the `pgraft` schema
 - Don't grant superuser to application users
 - Use connection limits and pg_hba.conf appropriately
 
@@ -216,7 +224,7 @@ log_line_prefix = '%t [%p]: [%l-1] user=%u,db=%d,app=%a,client=%h '
 ### What to Backup
 
 1. **PostgreSQL data directory** - All database data
-2. **pgraft data directory** - Raft state and logs
+2. **pgraft data directory** (`pgraft.data_dir`) - Raft state and logs; restore it only to the node it came from (see [Behaviour and Limits](limits.md#raft-state-and-pgraftdata_dir))
 3. **Configuration files** - postgresql.conf
 
 ### Backup Strategy

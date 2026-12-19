@@ -9,6 +9,8 @@
  */
 
 #include "postgres.h"
+#include "miscadmin.h"
+#include "storage/lwlock.h"
 #include "storage/shmem.h"
 #include "storage/spin.h"
 #include "utils/elog.h"
@@ -17,6 +19,12 @@
 
 #include "../include/pgraft_core.h"
 #include "../include/pgraft_go.h"
+
+/*
+ * Cluster state in shared memory.  Established once by
+ * pgraft_core_init_shared_memory() from the shmem startup hook.
+ */
+static pgraft_cluster_t *g_cluster = NULL;
 
 /*
  * Initialize core consensus system
@@ -61,8 +69,8 @@ pgraft_core_init(int32_t node_id, const char *address, int32_t port)
 	SpinLockRelease(&cluster->mutex);
 	
 	elog(INFO, "pgraft: core initialized node %d at %s:%d", node_id, address, port);
-	elog(INFO, "pgraft: cluster state: term=%d, leader=%lld, state=%s",
-		 cluster->current_term, (long long)cluster->leader_id, cluster->state);
+	elog(INFO, "pgraft: cluster state: term=%lld, leader=%lld, state=%s",
+		 (long long) cluster->current_term, (long long)cluster->leader_id, cluster->state);
 	
 	return 0;
 }
@@ -75,7 +83,8 @@ pgraft_core_add_node(int32_t node_id, const char *address, int32_t port)
 {
 	pgraft_cluster_t *cluster;
 	pgraft_node_t *node;
-	
+	int32_t		total_nodes;
+
 	cluster = pgraft_core_get_shared_memory();
 	if (!cluster)
 	{
@@ -87,14 +96,14 @@ pgraft_core_add_node(int32_t node_id, const char *address, int32_t port)
 	if (!cluster->initialized)
 	{
 		SpinLockRelease(&cluster->mutex);
-		elog(ERROR, "pgraft: cannot add node %d - core system not initialized", node_id);
+		elog(WARNING, "pgraft: cannot add node %d - core system not initialized", node_id);
 		return -1;
 	}
 	
-	if (cluster->num_nodes >= 16)
+	if (cluster->num_nodes >= PGRAFT_MAX_NODES)
 	{
 		SpinLockRelease(&cluster->mutex);
-		elog(ERROR, "pgraft: maximum number of nodes (16) reached");
+		elog(WARNING, "pgraft: maximum number of nodes (%d) reached", PGRAFT_MAX_NODES);
 		return -1;
 	}
 	
@@ -105,12 +114,12 @@ pgraft_core_add_node(int32_t node_id, const char *address, int32_t port)
 	node->port = port;
 	node->is_leader = false;
 	
-	cluster->num_nodes++;
-	
+	total_nodes = ++cluster->num_nodes;
+
 	SpinLockRelease(&cluster->mutex);
-	
+
 	elog(INFO, "pgraft: added node %d at %s:%d", node_id, address, port);
-	elog(INFO, "pgraft: total nodes in cluster: %d", cluster->num_nodes);
+	elog(INFO, "pgraft: total nodes in cluster: %d", total_nodes);
 	return 0;
 }
 
@@ -135,7 +144,7 @@ pgraft_core_remove_node(int32_t node_id)
 	if (!cluster->initialized)
 	{
 		SpinLockRelease(&cluster->mutex);
-		elog(ERROR, "pgraft: cannot remove node %d - core system not initialized", node_id);
+		elog(WARNING, "pgraft: cannot remove node %d - core system not initialized", node_id);
 		return -1;
 	}
 	
@@ -165,7 +174,7 @@ pgraft_core_get_cluster_state(pgraft_cluster_t *cluster)
 {
 	pgraft_cluster_t *shm_cluster;
 	
-	elog(LOG, "pgraft: pgraft_core_get_cluster_state called");
+	elog(DEBUG2, "pgraft: pgraft_core_get_cluster_state called");
 	
 	if (!cluster)
 	{
@@ -181,15 +190,15 @@ pgraft_core_get_cluster_state(pgraft_cluster_t *cluster)
 	if (!shm_cluster->initialized)
 	{
 		SpinLockRelease(&shm_cluster->mutex);
-		elog(LOG, "pgraft: core system not initialized in shared memory.");
+		elog(DEBUG2, "pgraft: core system not initialized in shared memory.");
 		memset(cluster, 0, sizeof(pgraft_cluster_t));
 	}
 	else
 	{
 		*cluster = *shm_cluster;
 		SpinLockRelease(&shm_cluster->mutex);
-		elog(LOG, "pgraft: got cluster state from shared memory: leader=%lld, term=%d", 
-			 (long long)cluster->leader_id, cluster->current_term);
+		elog(DEBUG2, "pgraft: got cluster state from shared memory: leader=%lld, term=%lld",
+			 (long long)cluster->leader_id, (long long) cluster->current_term);
 	}
 	
 	return 0;
@@ -217,7 +226,13 @@ pgraft_core_is_leader(void)
 		return false;
 	}
 	
-	is_leader = (cluster->node_id == cluster->leader_id);
+	/*
+	 * Until the worker has initialized raft and an election has completed,
+	 * both IDs hold placeholders (0 or -1) and compare equal.  No leader is
+	 * known then, so this node is not it.
+	 */
+	is_leader = (cluster->leader_id > 0 && cluster->node_id > 0 &&
+				 cluster->node_id == cluster->leader_id);
 	SpinLockRelease(&cluster->mutex);
 	
 	return is_leader;
@@ -261,38 +276,72 @@ pgraft_core_update_cluster_state(int64_t leader_id, int64_t current_term, const 
  * Update nodes array in shared memory
  */
 int
-pgraft_core_update_nodes(int32_t num_nodes, int32_t *node_ids, char **addresses)
+pgraft_core_update_nodes(int32_t num_nodes, int32_t *node_ids, char **addresses,
+						 int32_t *ports)
 {
 	pgraft_cluster_t *cluster;
-	int i;
-	
-	/* Get shared memory */
+	pgraft_node_t previous[PGRAFT_MAX_NODES];
+	int32_t		previous_count;
+	int			i;
+	int			j;
+
 	cluster = pgraft_core_get_shared_memory();
 	if (!cluster)
 		return -1;
-	
+
 	SpinLockAcquire(&cluster->mutex);
 	if (!cluster->initialized)
 	{
 		SpinLockRelease(&cluster->mutex);
 		return -1;
 	}
-	
-	/* Clear existing nodes */
+
+	/*
+	 * Snapshot what we already know before clearing.  This function is called
+	 * on every worker iteration from the node list the Go layer reports, which
+	 * carries only id and address; rebuilding the array from that alone used
+	 * to zero out every node's port and is_leader flag, permanently discarding
+	 * the values registered by pgraft_core_add_node().  So carry the fields
+	 * the refresh does not supply over from the matching previous entry.
+	 */
+	previous_count = cluster->num_nodes;
+	if (previous_count > PGRAFT_MAX_NODES)
+		previous_count = PGRAFT_MAX_NODES;
+	memcpy(previous, cluster->nodes, sizeof(previous));
+
 	memset(cluster->nodes, 0, sizeof(cluster->nodes));
 	cluster->num_nodes = 0;
-	
-	/* Copy up to 16 nodes */
-	for (i = 0; i < num_nodes && i < 16; i++)
+
+	for (i = 0; i < num_nodes && i < PGRAFT_MAX_NODES; i++)
 	{
-		cluster->nodes[i].id = node_ids[i];
-		strncpy(cluster->nodes[i].address, addresses[i], sizeof(cluster->nodes[i].address) - 1);
-		cluster->nodes[i].address[sizeof(cluster->nodes[i].address) - 1] = '\0';
+		pgraft_node_t *node = &cluster->nodes[i];
+
+		node->id = node_ids[i];
+		strncpy(node->address, addresses[i], sizeof(node->address) - 1);
+		node->address[sizeof(node->address) - 1] = '\0';
+		node->port = ports ? ports[i] : 0;
+		node->is_leader = (cluster->leader_id == (int64_t) node_ids[i]);
+
+		/* Recover anything the caller could not tell us. */
+		for (j = 0; j < previous_count; j++)
+		{
+			if (previous[j].id != node_ids[i])
+				continue;
+			if (node->port == 0)
+				node->port = previous[j].port;
+			if (node->address[0] == '\0')
+			{
+				strncpy(node->address, previous[j].address, sizeof(node->address) - 1);
+				node->address[sizeof(node->address) - 1] = '\0';
+			}
+			break;
+		}
+
 		cluster->num_nodes++;
 	}
-	
+
 	SpinLockRelease(&cluster->mutex);
-	
+
 	return 0;
 }
 
@@ -327,11 +376,11 @@ pgraft_core_get_leader_id(void)
 /*
  * Get current term
  */
-int32_t
+int64_t
 pgraft_core_get_current_term(void)
 {
 	pgraft_cluster_t *cluster;
-	int32_t		term;
+	int64_t		term;
 	
 	/* Get shared memory */
 	cluster = pgraft_core_get_shared_memory();
@@ -364,13 +413,15 @@ pgraft_core_cleanup(void)
 	cluster = pgraft_core_get_shared_memory();
 	if (cluster)
 	{
+		bool		was_initialized;
+
 		SpinLockAcquire(&cluster->mutex);
-		if (cluster->initialized)
-		{
-			cluster->initialized = false;
-			elog(INFO, "pgraft: core system cleaned up");
-		}
+		was_initialized = cluster->initialized;
+		cluster->initialized = false;
 		SpinLockRelease(&cluster->mutex);
+
+		if (was_initialized)
+			elog(LOG, "pgraft: core system cleaned up");
 	}
 }
 
@@ -380,51 +431,39 @@ pgraft_core_cleanup(void)
 void
 pgraft_core_init_shared_memory(void)
 {
-	pgraft_cluster_t *cluster;
 	bool		found;
-	
+
+	Assert(LWLockHeldByMe(AddinShmemInitLock));
+
 	elog(INFO, "pgraft: initializing shared memory");
-	
-	/* Get the shared memory pointer (should already be allocated) */
-	cluster = (pgraft_cluster_t *) ShmemInitStruct("pgraft_cluster",
-												   sizeof(pgraft_cluster_t),
-												   &found);
-	
-	if (cluster)
+
+	g_cluster = (pgraft_cluster_t *) ShmemInitStruct("pgraft_cluster",
+													 sizeof(pgraft_cluster_t),
+													 &found);
+
+	if (!found)
 	{
-		if (!found)
-		{
-			elog(INFO, "pgraft: creating new shared memory");
-			
-			/* Initialize shared memory */
-			memset(cluster, 0, sizeof(pgraft_cluster_t));
-			
-			/* Initialize mutex */
-			SpinLockInit(&cluster->mutex);
-			
-			/* Initialize default values */
-			cluster->initialized = false;
-			cluster->node_id = -1;
-			cluster->current_term = 0;
-			cluster->leader_id = -1;
-			strncpy(cluster->state, "stopped", sizeof(cluster->state) - 1);
-			cluster->state[sizeof(cluster->state) - 1] = '\0';
-			cluster->num_nodes = 0;
-			cluster->messages_processed = 0;
-			cluster->heartbeats_sent = 0;
-			cluster->elections_triggered = 0;
-			
-			elog(INFO, "pgraft: shared memory initialized");
-		}
-		else
-		{
-			elog(INFO, "pgraft: shared memory already exists");
-		}
+		elog(INFO, "pgraft: creating new shared memory");
+
+		memset(g_cluster, 0, sizeof(pgraft_cluster_t));
+
+		SpinLockInit(&g_cluster->mutex);
+
+		g_cluster->initialized = false;
+		g_cluster->node_id = -1;
+		g_cluster->current_term = 0;
+		g_cluster->leader_id = -1;
+		strncpy(g_cluster->state, "stopped", sizeof(g_cluster->state) - 1);
+		g_cluster->state[sizeof(g_cluster->state) - 1] = '\0';
+		g_cluster->num_nodes = 0;
+		g_cluster->messages_processed = 0;
+		g_cluster->heartbeats_sent = 0;
+		g_cluster->elections_triggered = 0;
+
+		elog(INFO, "pgraft: shared memory initialized");
 	}
 	else
-	{
-		elog(ERROR, "pgraft: failed to get shared memory pointer");
-	}
+		elog(INFO, "pgraft: shared memory already exists");
 }
 
 /*
@@ -433,20 +472,140 @@ pgraft_core_init_shared_memory(void)
 pgraft_cluster_t *
 pgraft_core_get_shared_memory(void)
 {
-	static pgraft_cluster_t *cluster = NULL;
-	bool		found;
-	
-	if (cluster == NULL)
+	/*
+	 * Pure attach.  Creating the segment on first touch (as this used to do)
+	 * races: a second process can observe found == true and start using
+	 * ->mutex before the creator reaches SpinLockInit().  Allocation now
+	 * happens exactly once, in the shmem startup hook, under
+	 * AddinShmemInitLock.
+	 */
+	if (g_cluster == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("pgraft shared memory is not initialized"),
+				 errhint("pgraft must be listed in shared_preload_libraries.")));
+
+	return g_cluster;
+}
+
+/*
+ * Only key/value commands set kv_client_id; in other commands the field may
+ * still hold whatever an earlier command left in the reused queue slot.
+ */
+#define PGRAFT_IS_KV_COMMAND(c) \
+	((c)->type == COMMAND_KV_PUT || (c)->type == COMMAND_KV_DELETE)
+
+/* Commands whose kv_client_id is set by the caller and may be looked up */
+#define PGRAFT_HAS_CLIENT_ID(c) \
+	(PGRAFT_IS_KV_COMMAND(c) || \
+	 (c)->type == COMMAND_ADD_NODE || (c)->type == COMMAND_REMOVE_NODE)
+
+/*
+ * Find the most recent key/value or membership command whose kv_client_id
+ * is client_id, looking at both the pending queue and the status buffer.
+ * Copies it to *cmd and returns true if found.
+ */
+bool
+pgraft_find_command_by_client_id(const char *client_id, pgraft_command_t *cmd)
+{
+	pgraft_worker_state_t *state = pgraft_worker_get_state();
+	int			found = -1;
+	bool		in_status = false;
+	int64_t		best_id = -1;
+	int			i;
+
+	if (client_id == NULL || client_id[0] == '\0')
+		return false;
+
+	SpinLockAcquire(&state->mutex);
+
+	for (i = 0; i < state->status_count; i++)
 	{
-		/* Get the shared memory pointer */
-		cluster = (pgraft_cluster_t *) ShmemInitStruct("pgraft_cluster",
-													   sizeof(pgraft_cluster_t),
-													   &found);
-		if (!found)
+		int			idx = (state->status_head + i) % MAX_COMMANDS;
+		pgraft_command_t *c = &state->status_commands[idx];
+
+		if (PGRAFT_HAS_CLIENT_ID(c) && c->timestamp > best_id &&
+			strcmp(c->kv_client_id, client_id) == 0)
 		{
-			/* Initialize shared memory when first accessed */
-			pgraft_core_init_shared_memory();
+			best_id = c->timestamp;
+			found = idx;
+			in_status = true;
 		}
 	}
-	return cluster;
+	for (i = 0; i < state->command_count; i++)
+	{
+		int			idx = (state->command_head + i) % MAX_COMMANDS;
+		pgraft_command_t *c = &state->commands[idx];
+
+		if (PGRAFT_HAS_CLIENT_ID(c) && c->timestamp > best_id &&
+			strcmp(c->kv_client_id, client_id) == 0)
+		{
+			best_id = c->timestamp;
+			found = idx;
+			in_status = false;
+		}
+	}
+	if (found >= 0)
+		*cmd = in_status ? state->status_commands[found] : state->commands[found];
+
+	SpinLockRelease(&state->mutex);
+
+	return found >= 0;
+}
+
+/*
+ * Record that the raft entry proposed for client_id has been applied here.
+ * Called by the background worker after applying a key/value entry; on nodes
+ * other than the one that queued the command there is simply no match.
+ */
+void
+pgraft_mark_command_applied(const char *client_id)
+{
+	pgraft_worker_state_t *state = pgraft_worker_get_state();
+	int			i;
+
+	if (client_id == NULL || client_id[0] == '\0')
+		return;
+
+	SpinLockAcquire(&state->mutex);
+	for (i = 0; i < state->status_count; i++)
+	{
+		int			idx = (state->status_head + i) % MAX_COMMANDS;
+		pgraft_command_t *c = &state->status_commands[idx];
+
+		if (PGRAFT_IS_KV_COMMAND(c) && c->status != COMMAND_STATUS_FAILED &&
+			strcmp(c->kv_client_id, client_id) == 0)
+			c->status = COMMAND_STATUS_APPLIED;
+	}
+	SpinLockRelease(&state->mutex);
+}
+
+/*
+ * Record that the raft entry proposed for client_id was rejected when it was
+ * applied (see PGRAFT_APPLY_REJECTED), so that the waiting backend reports a
+ * failure instead of timing out.
+ */
+void
+pgraft_mark_command_rejected(const char *client_id, const char *reason)
+{
+	pgraft_worker_state_t *state = pgraft_worker_get_state();
+	int			i;
+
+	if (client_id == NULL || client_id[0] == '\0')
+		return;
+
+	SpinLockAcquire(&state->mutex);
+	for (i = 0; i < state->status_count; i++)
+	{
+		int			idx = (state->status_head + i) % MAX_COMMANDS;
+		pgraft_command_t *c = &state->status_commands[idx];
+
+		if (PGRAFT_IS_KV_COMMAND(c) && strcmp(c->kv_client_id, client_id) == 0)
+		{
+			c->status = COMMAND_STATUS_FAILED;
+			strlcpy(c->error_message, reason ? reason : "rejected",
+					sizeof(c->error_message));
+		}
+	}
+	SpinLockRelease(&state->mutex);
 }

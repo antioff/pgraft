@@ -7,7 +7,7 @@ This page covers common issues and their solutions.
 ### Symptom
 
 ```sql
-SELECT pgraft_get_worker_state();
+SELECT pgraft.get_worker_state();
 -- Returns: STOPPED or ERROR
 ```
 
@@ -18,6 +18,15 @@ Check if pgraft is in `shared_preload_libraries`:
 ```sql
 SHOW shared_preload_libraries;
 ```
+
+This is mandatory: raft runs only in the pgraft background worker,
+which is registered when the server starts. pgraft refuses to load
+without it. Calling `pgraft.init()` does not start raft; it only
+reports whether the worker has initialized it.
+
+If pgraft is preloaded, look in the server log for `pgraft:` messages
+from the worker. When the worker fails, PostgreSQL restarts it after
+about 60 seconds, plus the worker's own startup delay of a few seconds.
 
 ### Solution
 
@@ -33,7 +42,7 @@ pg_ctl restart -D /path/to/data
 
 3. Verify:
 ```sql
-SELECT pgraft_get_worker_state();
+SELECT pgraft.get_worker_state();
 -- Should return: RUNNING
 ```
 
@@ -44,7 +53,7 @@ SELECT pgraft_get_worker_state();
 ### Symptom
 
 ```sql
-SELECT pgraft_add_node(2, '127.0.0.1', 7002);
+SELECT pgraft.add_node(2, '127.0.0.1', 7002);
 -- Error: "Cannot add node - this node is not the leader"
 ```
 
@@ -56,13 +65,13 @@ You're trying to add a node on a follower. Only the leader can add nodes.
 
 1. Find the leader:
 ```sql
-SELECT pgraft_get_leader();  -- Returns leader node ID
+SELECT pgraft.get_leader();  -- Returns leader node ID
 ```
 
 2. Connect to the leader node and run the command there:
 ```bash
 # If node 1 is leader, connect to its PostgreSQL port
-psql -h 127.0.0.1 -p 5432 -c "SELECT pgraft_add_node(2, '127.0.0.1', 7002);"
+psql -h 127.0.0.1 -p 5432 -c "SELECT pgraft.add_node(2, '127.0.0.1', 7002);"
 ```
 
 ---
@@ -72,10 +81,10 @@ psql -h 127.0.0.1 -p 5432 -c "SELECT pgraft_add_node(2, '127.0.0.1', 7002);"
 ### Symptom
 
 ```sql
-SELECT pgraft_get_leader();
+SELECT pgraft.get_leader();
 -- Returns: 0 (no leader)
 
-SELECT * FROM pgraft_get_cluster_status();
+SELECT * FROM pgraft.get_cluster_status();
 -- Shows term 0 or very low term
 ```
 
@@ -84,7 +93,7 @@ SELECT * FROM pgraft_get_cluster_status();
 1. **Cluster just started**: Leader election takes ~1 second
 2. **Network issues**: Nodes cannot communicate
 3. **No quorum**: Insufficient nodes for majority
-4. **Configuration mismatch**: Nodes have different cluster_ids
+4. **Configuration mismatch**: Nodes have different `pgraft.initial_cluster` lists (or orders), or different `pgraft.initial_cluster_token` values
 
 ### Solution
 
@@ -93,7 +102,7 @@ SELECT * FROM pgraft_get_cluster_status();
 ```bash
 # Wait 10 seconds and check again
 sleep 10
-psql -c "SELECT pgraft_get_leader();"
+psql -c "SELECT pgraft.get_leader();"
 ```
 
 #### 2. Check Network Connectivity
@@ -110,10 +119,10 @@ telnet 127.0.0.1 7002
 
 ```sql
 -- On each node, check configuration
-SHOW pgraft.cluster_id;  -- Must be same on all nodes
-SHOW pgraft.node_id;     -- Must be unique per node
-SHOW pgraft.address;     -- Node's own address
-SHOW pgraft.port;        -- Raft port (not PostgreSQL port)
+SHOW pgraft.name;                  -- Must be unique and appear in initial_cluster
+SHOW pgraft.initial_cluster;       -- Must be identical, in the same order, on all nodes
+SHOW pgraft.initial_cluster_token; -- Must be the same on all nodes
+SHOW pgraft.listen_peer_urls;      -- This node's raft address (not the PostgreSQL port)
 ```
 
 #### 4. Check Logs
@@ -135,11 +144,11 @@ Look for errors like:
 
 ```sql
 -- Term keeps increasing rapidly
-SELECT pgraft_get_term();
+SELECT pgraft.get_term();
 -- Returns: 156 (very high)
 
 -- Different leader each time you check
-SELECT pgraft_get_leader();
+SELECT pgraft.get_leader();
 ```
 
 ### Possible Causes
@@ -186,10 +195,10 @@ vmstat 1 10
 
 ### Symptom
 
-Added node using `pgraft_add_node()` but node doesn't appear in cluster:
+Added node using `pgraft.add_node()` but node doesn't appear in cluster:
 
 ```sql
-SELECT * FROM pgraft_get_nodes();
+SELECT * FROM pgraft.get_nodes();
 -- New node not listed
 ```
 
@@ -199,7 +208,7 @@ SELECT * FROM pgraft_get_nodes();
 
 ```bash
 # On the new node
-psql -c "SELECT pgraft_get_worker_state();"
+psql -c "SELECT pgraft.get_worker_state();"
 # Should be RUNNING
 ```
 
@@ -207,20 +216,19 @@ psql -c "SELECT pgraft_get_worker_state();"
 
 ```sql
 -- On the new node
-SHOW pgraft.cluster_id;  -- Must match existing cluster
-SHOW pgraft.node_id;     -- Must match ID used in pgraft_add_node()
-SHOW pgraft.address;     -- Must match address used in pgraft_add_node()
-SHOW pgraft.port;        -- Must match port used in pgraft_add_node()
+SHOW pgraft.initial_cluster_token; -- Must match the existing cluster
+SHOW pgraft.initial_cluster_state; -- Must be 'existing'
+SHOW pgraft.initial_cluster;       -- Position of this node gives the ID used in pgraft.add_node()
+SHOW pgraft.listen_peer_urls;      -- Host and port must match those used in pgraft.add_node()
 ```
 
 ### Solution
 
-1. **Ensure node is initialized:**
-```sql
--- On the new node
-CREATE EXTENSION IF NOT EXISTS pgraft;
-SELECT pgraft_init();
-```
+1. **Ensure the node's worker is running:** the new node must be started
+with `shared_preload_libraries = 'pgraft'`,
+`pgraft.initial_cluster_state = 'existing'` and an empty
+`pgraft.data_dir`; check its server log for `pgraft:` messages.
+See [Adding a Node](../user-guide/cluster-operations.md#adding-a-node).
 
 2. **Verify network connectivity:**
 ```bash
@@ -285,11 +293,13 @@ CREATE EXTENSION pgraft;
 
 ### Solution
 
-1. **Verify extension files are installed:**
+1. **Verify extension files are installed** (by `make install`, which
+puts the libraries in `pg_config --pkglibdir`; use `.so` instead of
+`.dylib` on Linux):
 ```bash
 # Check library files
-ls -l $(pg_config --libdir)/pgraft*.dylib
-ls -l $(pg_config --libdir)/pgraft_go.dylib
+ls -l $(pg_config --pkglibdir)/pgraft*.dylib
+ls -l $(pg_config --pkglibdir)/pgraft_go.dylib
 
 # Check SQL files
 ls -l $(pg_config --sharedir)/extension/pgraft*
@@ -297,13 +307,13 @@ ls -l $(pg_config --sharedir)/extension/pgraft*
 
 2. **Check file permissions:**
 ```bash
-chmod 755 $(pg_config --libdir)/pgraft*.dylib
+chmod 755 $(pg_config --pkglibdir)/pgraft*.dylib
 ```
 
 3. **Verify architecture compatibility:**
 ```bash
 # Check if library is for correct architecture
-file $(pg_config --libdir)/pgraft.dylib
+file $(pg_config --pkglibdir)/pgraft.dylib
 
 # Should match your system architecture
 uname -m
@@ -312,10 +322,10 @@ uname -m
 4. **Check for missing dependencies:**
 ```bash
 # macOS
-otool -L $(pg_config --libdir)/pgraft.dylib
+otool -L $(pg_config --pkglibdir)/pgraft.dylib
 
 # Linux
-ldd $(pg_config --libdir)/pgraft.so
+ldd $(pg_config --pkglibdir)/pgraft.so
 ```
 
 ---
@@ -385,31 +395,22 @@ make PG_CONFIG=/path/to/pg_config
 
 ```sql
 -- Check log lag
-SELECT * FROM pgraft_log_get_stats();
+SELECT * FROM pgraft.log_get_stats();
 
 -- Monitor replication
-SELECT * FROM pgraft_log_get_replication_status();
+SELECT * FROM pgraft.log_get_replication_status();
 ```
 
 ### Solution
 
-#### 1. Tune Batch Settings
+#### 1. Adjust Snapshot Frequency
 
 ```ini
-# Increase batch size for better throughput
-pgraft.batch_size = 200
-pgraft.max_batch_delay = 20
+# More frequent snapshots keep the raft log shorter (takes effect at restart)
+pgraft.snapshot_count = 5000
 ```
 
-#### 2. Adjust Snapshot Frequency
-
-```ini
-# More frequent snapshots reduce log size
-pgraft.snapshot_interval = 5000
-pgraft.max_log_entries = 500
-```
-
-#### 3. Check System Resources
+#### 2. Check System Resources
 
 ```bash
 # CPU usage
@@ -436,18 +437,18 @@ iostat -x 1 10
 ```bash
 # In a 3-node cluster, isolate one node
 # On isolated node:
-psql -c "SELECT pgraft_is_leader();"  # Should be false
-psql -c "SELECT pgraft_add_node(4, '127.0.0.1', 7004);"  # Should fail
+psql -c "SELECT pgraft.is_leader();"  # Should be false (if it was the leader, within one election timeout)
+psql -c "SELECT pgraft.kv_put('partition-test', 'minority');"  # Should fail
 
 # On majority partition (2 nodes):
-psql -c "SELECT pgraft_is_leader();"  # One should be true
-psql -c "SELECT pgraft_add_node(4, '127.0.0.1', 7004);"  # Should succeed
+psql -c "SELECT pgraft.is_leader();"  # One should be true
+psql -c "SELECT pgraft.kv_put('partition-test', 'majority');"  # Should succeed on the leader
 ```
 
 2. **Monitor term numbers:**
 ```sql
 -- Term should be stable during normal operation
-SELECT pgraft_get_term();
+SELECT pgraft.get_term();
 ```
 
 See [Split-Brain Protection](../concepts/split-brain.md) for detailed explanation.
@@ -459,7 +460,7 @@ See [Split-Brain Protection](../concepts/split-brain.md) for detailed explanatio
 ### Enable Debug Logging
 
 ```sql
-SELECT pgraft_set_debug(true);
+SELECT pgraft.set_debug(true);
 ```
 
 This will log detailed information about:
@@ -477,7 +478,7 @@ tail -f /path/to/postgresql/log/postgresql-*.log | grep "pgraft:"
 ### Disable Debug Logging
 
 ```sql
-SELECT pgraft_set_debug(false);
+SELECT pgraft.set_debug(false);
 ```
 
 ---
@@ -493,19 +494,19 @@ tail -100 /path/to/postgresql/log/postgresql-*.log | grep pgraft
 
 2. **Gather diagnostic information:**
 ```sql
-SELECT pgraft_get_version();
-SELECT * FROM pgraft_get_cluster_status();
-SELECT * FROM pgraft_get_nodes();
-SELECT * FROM pgraft_log_get_stats();
-SELECT pgraft_get_worker_state();
+SELECT pgraft.get_version();
+SELECT * FROM pgraft.get_cluster_status();
+SELECT * FROM pgraft.get_nodes();
+SELECT * FROM pgraft.log_get_stats();
+SELECT pgraft.get_worker_state();
 ```
 
 3. **Enable debug mode and reproduce the issue:**
 ```sql
-SELECT pgraft_set_debug(true);
+SELECT pgraft.set_debug(true);
 -- Reproduce the problem
 -- Copy relevant logs
-SELECT pgraft_set_debug(false);
+SELECT pgraft.set_debug(false);
 ```
 
 4. **Report the issue** on the GitHub repository with:

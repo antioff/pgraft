@@ -49,6 +49,18 @@ typedef struct PgRaftKVEntry
  * Apply a committed Raft entry to local PostgreSQL
  * Called on BOTH leader and followers
  */
+/*
+ * Results of applying one committed raft entry.  REJECTED means the entry can
+ * never be applied and would be refused identically on every node (malformed
+ * payload, unknown operation, a key/value limit); it is recorded as applied so
+ * that every node moves past it.  RETRY means applying failed for a reason
+ * local to this node, and the same entry must be tried again before anything
+ * later is applied.
+ */
+#define PGRAFT_APPLY_OK			0
+#define PGRAFT_APPLY_REJECTED	1
+#define PGRAFT_APPLY_RETRY		(-1)
+
 extern int	pgraft_apply_entry_to_postgres(uint64 raft_index, const char *data, size_t len);
 
 /*
@@ -90,7 +102,29 @@ extern int pgraft_apply_kv_operation(uint64 raft_index, const char *json_data, s
  * Callback from Go layer to enqueue entry for application
  * This is called by the Go Raft implementation when an entry is committed
  */
-extern int pgraft_enqueue_for_apply_from_go(unsigned long long raft_index, const char *data, unsigned long data_len);
+extern PGDLLEXPORT int pgraft_enqueue_for_apply_from_go(unsigned long long raft_index, const char *data, unsigned long data_len);
+
+/*
+ * Callback from the Go layer asking for the largest payload the apply queue
+ * accepts, so that larger proposals can be refused up front.
+ */
+extern PGDLLEXPORT unsigned long pgraft_apply_max_payload_from_go(void);
+
+/*
+ * Callback from the Go layer asking how far the local state machine has been
+ * advanced, so raft can be configured with Applied and skip redelivering
+ * already-applied history.
+ */
+extern PGDLLEXPORT unsigned long long pgraft_applied_index_from_go(void);
+
+/*
+ * Callbacks from the Go layer for raft snapshots of the state machine: queue
+ * the restore of a received or recovered snapshot, ask the worker to
+ * serialize the state machine at an index, and collect the result.
+ */
+extern PGDLLEXPORT int pgraft_enqueue_snapshot_restore_from_go(unsigned long long raft_index, char *data, unsigned long data_len);
+extern PGDLLEXPORT int pgraft_enqueue_snapshot_take_from_go(unsigned long long raft_index);
+extern PGDLLEXPORT char *pgraft_take_snapshot_from_go(unsigned long long *raft_index, unsigned long *data_len);
 
 /*
  * Note: Key-value operations (put/get/delete) are declared in pgraft_kv.h

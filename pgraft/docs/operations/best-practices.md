@@ -89,23 +89,23 @@ election_timeout >= 10 × heartbeat_interval
 # Default (recommended)
 pgraft.heartbeat_interval = 100  # 100ms
 
-# High-throughput systems
-pgraft.heartbeat_interval = 50   # 50ms (more network traffic)
-
-# Low-priority systems
+# Higher-latency networks
 pgraft.heartbeat_interval = 200  # 200ms (less overhead)
 ```
+
+Raft counts time in 100 ms ticks, and both values are rounded down to
+whole ticks, so use multiples of 100; a heartbeat interval below 100 ms
+is treated as 100 ms. Both settings are read only when the server
+starts.
 
 ### Snapshot Configuration
 
 ```ini
 # Frequent snapshots (faster recovery, more I/O)
-pgraft.snapshot_interval = 5000
-pgraft.max_log_entries = 500
+pgraft.snapshot_count = 5000
 
 # Infrequent snapshots (less I/O, slower recovery)
-pgraft.snapshot_interval = 100000
-pgraft.max_log_entries = 10000
+pgraft.snapshot_count = 100000
 ```
 
 **Trade-offs:**
@@ -120,16 +120,18 @@ pgraft.max_log_entries = 10000
 
 ```sql
 -- 1. Check if leader
-SELECT pgraft_is_leader();
+SELECT pgraft.is_leader();
 
 -- 2. If not leader, find and connect to leader
-SELECT pgraft_get_leader();
+SELECT pgraft.get_leader();
 
--- 3. Add node
-SELECT pgraft_add_node(4, '192.168.1.14', 7004);
+-- 3. Add node 4, after starting it with
+--    pgraft.initial_cluster_state = 'existing' (see Cluster Operations)
+SELECT pgraft.add_node(4, '192.168.1.14', 7001);
 ```
 
 **Best practice:** Add one node at a time, wait for it to catch up before adding next.
+See [Cluster Operations](../user-guide/cluster-operations.md#adding-a-node).
 
 ### Removing Nodes
 
@@ -137,10 +139,10 @@ SELECT pgraft_add_node(4, '192.168.1.14', 7004);
 
 ```sql
 -- 1. Verify cluster health
-SELECT * FROM pgraft_get_cluster_status();
+SELECT * FROM pgraft.get_cluster_status();
 
 -- 2. Remove node (on leader)
-SELECT pgraft_remove_node(4);
+SELECT pgraft.remove_node(4);
 
 -- 3. Shutdown removed node's PostgreSQL
 -- On node 4:
@@ -182,13 +184,13 @@ Monitor these continuously:
 
 ```sql
 -- Leader exists (should always be true)
-SELECT pgraft_get_leader() > 0;
+SELECT pgraft.get_leader() > 0;
 
 -- Worker running (should always be RUNNING)
-SELECT pgraft_get_worker_state() = 'RUNNING';
+SELECT pgraft.get_worker_state() = 'RUNNING';
 
 -- Term stable (should not increase frequently)
-SELECT pgraft_get_term();
+SELECT pgraft.get_term();
 ```
 
 ### Set Up Alerts
@@ -229,42 +231,60 @@ cp $PGDATA/postgresql.conf /backup/
 
 **Scenario: Total cluster loss**
 
-1. **Restore one node from backup**
-2. **Initialize new cluster:**
-```sql
-CREATE EXTENSION pgraft;
-SELECT pgraft_init();
-```
-3. **Add other nodes:**
-```sql
-SELECT pgraft_add_node(2, '192.168.1.12', 7002);
-SELECT pgraft_add_node(3, '192.168.1.13', 7003);
-```
+1. **Restore PostgreSQL** on each node from backup.
+2. **Start a fresh raft cluster:** stop PostgreSQL on every node, empty
+   `pgraft.data_dir` on every node, and make sure every node has the
+   same `pgraft.initial_cluster` and `pgraft.initial_cluster_state = 'new'`.
+3. **Start PostgreSQL on all nodes.** The nodes form a new cluster from
+   `pgraft.initial_cluster` and elect a leader; no SQL step is needed.
+
+Do not restart a single node with an empty `pgraft.data_dir` while the
+rest of the cluster keeps its raft state: as in etcd, a member that has
+lost its state should be removed with `pgraft.remove_node()` and then
+added back as a new member with `pgraft.initial_cluster_state =
+'existing'` and `pgraft.add_node()`.
 
 ## Security
 
 ### Network Security
 
-**Firewall rules:**
-```bash
-# Allow Raft communication between nodes
-# Node 1 → Node 2, 3
-iptables -A INPUT -p tcp --dport 7002 -s node1_ip -j ACCEPT
-iptables -A INPUT -p tcp --dport 7003 -s node1_ip -j ACCEPT
+Raft traffic between nodes is not encrypted: TLS is not implemented,
+and the `pgraft.*` TLS settings are accepted but ignored. Peers
+authenticate each other with an HMAC handshake keyed by
+`pgraft.initial_cluster_token`, so use a long, random token and keep it
+the same on every node.
 
-# Node 2 → Node 1, 3
-# ... etc
+**Firewall rules:** accept the raft peer port only from the other
+members.
+
+```bash
+# On each node, with the raft peer port 7001
+iptables -A INPUT -p tcp --dport 7001 -s node1_ip -j ACCEPT
+iptables -A INPUT -p tcp --dport 7001 -s node2_ip -j ACCEPT
+iptables -A INPUT -p tcp --dport 7001 -s node3_ip -j ACCEPT
+iptables -A INPUT -p tcp --dport 7001 -j DROP
 ```
 
 **Best practice:** Use VPN or private network for inter-node communication.
 
 ### Access Control
 
-**Limit pgraft functions to superuser:**
+Read-only pgraft functions and the etcd-compatible views are granted
+to `PUBLIC`; functions that change cluster or key/value state are
+revoked from `PUBLIC`. Roles other than the extension owner also need
+`USAGE` on the `pgraft` schema. Grant write functions only to the roles
+that need them, rather than making application users superusers:
+
 ```sql
--- pgraft functions already require superuser
--- Don't grant superuser to application users
+GRANT USAGE ON SCHEMA pgraft TO app_writer;
+GRANT EXECUTE ON FUNCTION pgraft.kv_put(text, text) TO app_writer;
+GRANT EXECUTE ON FUNCTION pgraft.kv_delete(text) TO app_writer;
 ```
+
+See [Privileges](../user-guide/sql-functions.md#privileges) for the
+privilege on every function and view.
+
+See also [Operational Behaviour and Limits](limits.md).
 
 ## Performance
 
@@ -306,7 +326,7 @@ iptables -A INPUT -p tcp --dport 7003 -s node1_ip -j ACCEPT
 pg_ctl stop -D /data/leader -m immediate
 
 # Verify new leader elected
-psql -h follower1 -c "SELECT pgraft_get_leader();"
+psql -h follower1 -c "SELECT pgraft.get_leader();"
 
 # Restart failed node
 pg_ctl start -D /data/leader
@@ -406,27 +426,23 @@ shared_buffers = 4GB
 shared_preload_libraries = 'pgraft'
 
 # Core cluster configuration
-pgraft.cluster_id = 'production-cluster'
-pgraft.node_id = 1
-pgraft.address = '10.0.1.11'
-pgraft.port = 7001
-pgraft.data_dir = '/var/lib/postgresql/pgraft'
+pgraft.name = 'node1'
+pgraft.initial_cluster = 'node1=http://10.0.1.11:7001,node2=http://10.0.1.12:7001,node3=http://10.0.1.13:7001,node4=http://10.0.1.14:7001,node5=http://10.0.1.15:7001'
+pgraft.listen_peer_urls = 'http://10.0.1.11:7001'
+pgraft.initial_advertise_peer_urls = 'http://10.0.1.11:7001'
+pgraft.listen_client_urls = 'http://10.0.1.11:2379'
+pgraft.advertise_client_urls = 'http://10.0.1.11:2379'
+pgraft.initial_cluster_state = 'new'
+pgraft.initial_cluster_token = 'a-long-random-production-token'
+pgraft.data_dir = '/var/lib/pgraft'
 
 # Consensus settings (tuned for datacenter LAN)
 pgraft.election_timeout = 1000
 pgraft.heartbeat_interval = 100
-pgraft.snapshot_interval = 10000
-pgraft.max_log_entries = 1000
-
-# Performance
-pgraft.batch_size = 100
-pgraft.max_batch_delay = 10
-pgraft.compaction_threshold = 10000
-
-# Monitoring
-pgraft.metrics_enabled = true
-pgraft.metrics_port = 9100
+pgraft.snapshot_count = 10000
 ```
 
-Repeat for nodes 2, 3, 4, 5 with different `node_id`, `address`, and `port` values.
+Repeat for nodes 2 to 5, changing `pgraft.name` and the node's own
+address in the four `*_urls` settings. `pgraft.initial_cluster` and
+`pgraft.initial_cluster_token` stay identical on every node.
 

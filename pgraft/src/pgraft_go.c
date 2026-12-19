@@ -10,12 +10,14 @@
 
 #include "postgres.h"
 #include "miscadmin.h"
+#include "storage/ipc.h"
 #include "utils/elog.h"
 #include "utils/guc.h"
 
 #include <dlfcn.h>
 #include <unistd.h>
 
+#include "../include/pgraft.h"
 #include "../include/pgraft_go.h"
 #include "../include/pgraft_state.h"
 #include "../include/pgraft_guc.h"
@@ -35,7 +37,6 @@ static int pgraft_go_check_version(void);
 static void *go_lib_handle = NULL;
 
 /* Function pointers */
-static pgraft_go_init_func pgraft_go_init_ptr = NULL;
 static pgraft_go_init_config_func pgraft_go_init_config_ptr = NULL;
 static pgraft_go_start_func pgraft_go_start_ptr = NULL;
 static pgraft_go_start_func pgraft_go_start_background_ptr = NULL;  /* Same signature as start */
@@ -59,6 +60,45 @@ static pgraft_go_free_string_func pgraft_go_free_string_ptr = NULL;
 static pgraft_go_update_cluster_state_func pgraft_go_update_cluster_state_ptr = NULL;
 static pgraft_go_replicate_log_entry_func pgraft_go_replicate_log_entry_ptr = NULL;
 
+/* Resolved lazily on first tick; cleared by pgraft_go_reset_symbols(). */
+typedef int (*pgraft_go_tick_func) (void);
+static pgraft_go_tick_func pgraft_go_tick_ptr = NULL;
+
+/*
+ * Reset every cached function pointer to NULL.
+ *
+ * Used both when unloading the library and when symbol loading fails partway
+ * through, so we never leave dangling pointers into an unmapped (or partially
+ * bound) library that later callers might invoke.
+ */
+static void
+pgraft_go_reset_symbols(void)
+{
+	pgraft_go_init_config_ptr = NULL;
+	pgraft_go_start_ptr = NULL;
+	pgraft_go_start_background_ptr = NULL;
+	pgraft_go_stop_ptr = NULL;
+	pgraft_go_add_peer_ptr = NULL;
+	pgraft_go_remove_peer_ptr = NULL;
+	pgraft_go_get_leader_ptr = NULL;
+	pgraft_go_get_term_ptr = NULL;
+	pgraft_go_get_node_id_ptr = NULL;
+	pgraft_go_is_initialized_ptr = NULL;
+	pgraft_go_is_leader_ptr = NULL;
+	pgraft_go_append_log_ptr = NULL;
+	pgraft_go_get_nodes_ptr = NULL;
+	pgraft_go_log_replicate_ptr = NULL;
+	pgraft_go_version_ptr = NULL;
+	pgraft_go_test_ptr = NULL;
+	pgraft_go_set_debug_ptr = NULL;
+	pgraft_go_start_network_server_ptr = NULL;
+	pgraft_go_trigger_heartbeat_ptr = NULL;
+	pgraft_go_free_string_ptr = NULL;
+	pgraft_go_update_cluster_state_ptr = NULL;
+	pgraft_go_replicate_log_entry_ptr = NULL;
+	pgraft_go_tick_ptr = NULL;
+}
+
 /*
  * Load Go Raft library dynamically
  */
@@ -68,14 +108,14 @@ pgraft_go_load_library(void)
 	char	   *lib_path_to_load;
 
 	/* Check if already loaded in this process */
-	if (go_lib_handle != NULL && pgraft_go_init_ptr != NULL)
+	if (go_lib_handle != NULL && pgraft_go_init_config_ptr != NULL)
 	{
 		elog(DEBUG1, "pgraft: go library already loaded in this process");
 		return 0; /* Already loaded */
 	}
 	
 	/* If handle exists but function pointers are NULL, we need to reload symbols */
-	if (go_lib_handle != NULL && pgraft_go_init_ptr == NULL)
+	if (go_lib_handle != NULL && pgraft_go_init_config_ptr == NULL)
 	{
 		elog(LOG, "pgraft: go library handle exists but symbols not loaded, reloading symbols");
 		if (pgraft_go_load_symbols() != 0)
@@ -87,14 +127,14 @@ pgraft_go_load_library(void)
 	}
 
 	/* Determine library path with multiple fallbacks for cross-platform compatibility */
-	lib_path_to_load = go_library_path;
+	lib_path_to_load = pgraft_guc_go_library_path;
 	if (lib_path_to_load == NULL || strlen(lib_path_to_load) == 0)
 	{
 		/* Fallback to pkglibdir if GUC is not set */
 		static char default_path[MAXPGPATH];
 		snprintf(default_path, sizeof(default_path), "%s/%s", PKGLIBDIR, GO_LIB_NAME);
 		lib_path_to_load = default_path;
-		elog(LOG, "pgraft: pgraft.go_library_path GUC is empty, using default path: %s", lib_path_to_load);
+		elog(LOG, "pgraft: pgraft.go_library_path is empty, using default path: %s", lib_path_to_load);
 	}
 
 	/* Verify library exists, with fallback search paths */
@@ -158,16 +198,21 @@ pgraft_go_load_library(void)
 	/* Load function symbols with proper error handling */
 	if (pgraft_go_load_symbols() != 0)
 	{
-		/* Don't dlclose - keep library for process lifetime */
+		/* Symbol loading failed - drop the handle AND clear any pointers that
+		 * were bound before the failure, so we don't report a partially-bound
+		 * library as "already loaded" on the next attempt. */
+		dlclose(go_lib_handle);
 		go_lib_handle = NULL;
+		pgraft_go_reset_symbols();
 		return -1;
 	}
 
 	/* Verify version compatibility */
 	if (pgraft_go_check_version() != 0)
 	{
-		/* Don't dlclose - keep library for process lifetime */
+		dlclose(go_lib_handle);
 		go_lib_handle = NULL;
+		pgraft_go_reset_symbols();
 		return -1;
 	}
 
@@ -190,24 +235,10 @@ pgraft_go_unload_library(void)
 		dlclose(go_lib_handle);
 		go_lib_handle = NULL;
 	}
-	
-	/* Reset function pointers */
-	pgraft_go_init_ptr = NULL;
-	pgraft_go_init_config_ptr = NULL;
-	pgraft_go_start_ptr = NULL;
-	pgraft_go_stop_ptr = NULL;
-	pgraft_go_add_peer_ptr = NULL;
-	pgraft_go_remove_peer_ptr = NULL;
-	pgraft_go_get_leader_ptr = NULL;
-	pgraft_go_get_term_ptr = NULL;
-	pgraft_go_get_node_id_ptr = NULL;
-	pgraft_go_is_leader_ptr = NULL;
-	pgraft_go_get_nodes_ptr = NULL;
-	pgraft_go_version_ptr = NULL;
-	pgraft_go_test_ptr = NULL;
-	pgraft_go_set_debug_ptr = NULL;
-	pgraft_go_free_string_ptr = NULL;
-	
+
+	/* Reset ALL function pointers so none dangle into the unmapped library */
+	pgraft_go_reset_symbols();
+
 	/* Update shared memory state */
 	pgraft_state_set_go_lib_loaded(false);
 	
@@ -225,11 +256,18 @@ pgraft_go_is_loaded(void)
 	return (go_lib_handle != NULL);
 }
 
-/* Function pointer accessors */
+/*
+ * Function pointer accessors
+ *
+ * The legacy pgraft_go_init(), with its hardcoded /tmp data directory and a
+ * single-member bootstrap, is gone from the Go library; raft is initialized
+ * only through pgraft_go_init_with_config().  The accessor stays so existing
+ * callers fail cleanly.
+ */
 pgraft_go_init_func
 pgraft_go_get_init_func(void)
 {
-	return pgraft_go_init_ptr;
+	return NULL;
 }
 
 pgraft_go_start_func
@@ -336,35 +374,11 @@ pgraft_go_get_replicate_log_entry_func(void)
 }
 
 /*
- * Initialize the Go library (legacy version)
- */
-int
-pgraft_go_init(int node_id, char *address, int port)
-{
-	pgraft_go_init_func init_func;
-	
-	if (!pgraft_go_is_loaded()) {
-		elog(ERROR, "pgraft: go library not loaded");
-		return -1;
-	}
-	
-	init_func = pgraft_go_get_init_func();
-	if (init_func == NULL) {
-		elog(ERROR, "pgraft: failed to get init function");
-		return -1;
-	}
-	
-	return init_func(node_id, address, port);
-}
-
-/*
  * Initialize the Go library with etcd-style configuration
  */
 int
 pgraft_go_init_with_config(pgraft_go_config_t *config)
 {
-	pgraft_go_init_func init_func;
-	
 	if (!pgraft_go_is_loaded()) {
 		elog(ERROR, "pgraft: go library not loaded");
 		return -1;
@@ -372,17 +386,8 @@ pgraft_go_init_with_config(pgraft_go_config_t *config)
 	
 	if (pgraft_go_init_config_ptr == NULL)
 	{
-		elog(WARNING, "pgraft: new configuration function not available, falling back to legacy init");
-		init_func = pgraft_go_get_init_func();
-		if (init_func != NULL)
-		{
-			return init_func(config->node_id, config->address, config->port);
-		}
-		else
-		{
-			elog(ERROR, "pgraft: no init function available");
-			return -1;
-		}
+		elog(ERROR, "pgraft: go library has no pgraft_go_init_config function");
+		return -1;
 	}
 	
 	elog(INFO, "pgraft: initializing with configuration");
@@ -400,12 +405,37 @@ pgraft_go_init_with_config(pgraft_go_config_t *config)
 }
 
 /*
+ * Stop raft as the process exits.
+ *
+ * Runs from before_shmem_exit, on the process's main thread, so raft's node
+ * is stopped, the peer connections are closed and its storage is made durable
+ * before the process goes away instead of being cut off mid-write.
+ */
+static void
+pgraft_go_shutdown(int code, Datum arg)
+{
+	pgraft_go_cleanup_func cleanup;
+
+	(void) code;
+	(void) arg;
+
+	if (go_lib_handle == NULL)
+		return;
+
+	cleanup = (pgraft_go_cleanup_func) dlsym(go_lib_handle, "cleanup_pgraft");
+	if (cleanup != NULL)
+		cleanup();
+}
+
+/*
  * Start the Go library
  */
 int
 pgraft_go_start(void)
 {
+	static bool shutdown_registered = false;
 	pgraft_go_start_func start_func;
+	int			result;
 	
 	if (!pgraft_go_is_loaded()) {
 		elog(ERROR, "pgraft: go library not loaded");
@@ -418,7 +448,16 @@ pgraft_go_start(void)
 		return -1;
 	}
 	
-	return start_func();
+	result = start_func();
+
+	/* Once raft runs in this process, make sure it is stopped on exit. */
+	if (result == 0 && !shutdown_registered)
+	{
+		before_shmem_exit(pgraft_go_shutdown, (Datum) 0);
+		shutdown_registered = true;
+	}
+
+	return result;
 }
 
 /*
@@ -448,19 +487,22 @@ pgraft_go_connect_to_peers(void)
 {
 	typedef int (*connect_peers_func)(void);
 	connect_peers_func func;
-	
+	char	   *error;
+
 	if (!pgraft_go_is_loaded()) {
 		elog(WARNING, "pgraft: go library not loaded, cannot connect to peers");
 		return -1;
 	}
-	
+
 	dlerror();  /* Clear any existing error */
 	func = (connect_peers_func) dlsym(go_lib_handle, "pgraft_go_connect_to_peers");
 	if (func == NULL) {
-		elog(WARNING, "pgraft: pgraft_go_connect_to_peers function not found: %s", dlerror());
+		error = dlerror();
+		elog(WARNING, "pgraft: pgraft_go_connect_to_peers function not found: %s",
+			 error ? error : "unknown error");
 		return -1;
 	}
-	
+
 	return func();
 }
 
@@ -540,29 +582,17 @@ pgraft_go_load_symbols(void)
 	dlerror();
 	
 	/* Load function pointers with error checking */
-	pgraft_go_init_ptr = (pgraft_go_init_func) dlsym(go_lib_handle, "pgraft_go_init");
+	pgraft_go_init_config_ptr = (pgraft_go_init_config_func) dlsym(go_lib_handle, "pgraft_go_init_config");
 	if ((error = dlerror()) != NULL)
 	{
-		elog(ERROR, "pgraft: failed to load symbol 'pgraft_go_init': %s", error);
+		elog(WARNING, "pgraft: failed to load symbol 'pgraft_go_init_config': %s", error);
 		return -1;
-	}
-	
-	/* Load new etcd-style init function (optional for backward compatibility) */
-	pgraft_go_init_config_ptr = (pgraft_go_init_config_func) dlsym(go_lib_handle, "pgraft_go_init_config");
-	dlerror(); /* Clear error since this is optional */
-	if (pgraft_go_init_config_ptr != NULL)
-	{
-		elog(LOG, "pgraft: etcd-style init function 'pgraft_go_init_config' loaded");
-	}
-	else
-	{
-		elog(LOG, "pgraft: etcd-style init function not found, using legacy init");
 	}
 	
 	pgraft_go_start_ptr = (pgraft_go_start_func) dlsym(go_lib_handle, "pgraft_go_start");
 	if ((error = dlerror()) != NULL)
 	{
-		elog(ERROR, "pgraft: failed to load symbol 'pgraft_go_start': %s", error);
+		elog(WARNING, "pgraft: failed to load symbol 'pgraft_go_start': %s", error);
 		return -1;
 	}
 	
@@ -576,42 +606,42 @@ pgraft_go_load_symbols(void)
 	pgraft_go_stop_ptr = (pgraft_go_stop_func) dlsym(go_lib_handle, "pgraft_go_stop");
 	if ((error = dlerror()) != NULL)
 	{
-		elog(ERROR, "pgraft: failed to load symbol 'pgraft_go_stop': %s", error);
+		elog(WARNING, "pgraft: failed to load symbol 'pgraft_go_stop': %s", error);
 		return -1;
 	}
 	
 	pgraft_go_add_peer_ptr = (pgraft_go_add_peer_func) dlsym(go_lib_handle, "pgraft_go_add_peer");
 	if ((error = dlerror()) != NULL)
 	{
-		elog(ERROR, "pgraft: failed to load symbol 'pgraft_go_add_peer': %s", error);
+		elog(WARNING, "pgraft: failed to load symbol 'pgraft_go_add_peer': %s", error);
 		return -1;
 	}
 	
 	pgraft_go_get_leader_ptr = (pgraft_go_get_leader_func) dlsym(go_lib_handle, "pgraft_go_get_leader");
 	if ((error = dlerror()) != NULL)
 	{
-		elog(ERROR, "pgraft: failed to load symbol 'pgraft_go_get_leader': %s", error);
+		elog(WARNING, "pgraft: failed to load symbol 'pgraft_go_get_leader': %s", error);
 		return -1;
 	}
 	
 	pgraft_go_get_term_ptr = (pgraft_go_get_term_func) dlsym(go_lib_handle, "pgraft_go_get_term");
 	if ((error = dlerror()) != NULL)
 	{
-		elog(ERROR, "pgraft: failed to load symbol 'pgraft_go_get_term': %s", error);
+		elog(WARNING, "pgraft: failed to load symbol 'pgraft_go_get_term': %s", error);
 		return -1;
 	}
 	
 	pgraft_go_get_node_id_ptr = (pgraft_go_get_node_id_func) dlsym(go_lib_handle, "pgraft_go_get_node_id");
 	if ((error = dlerror()) != NULL)
 	{
-		elog(ERROR, "pgraft: failed to load symbol 'pgraft_go_get_node_id': %s", error);
+		elog(WARNING, "pgraft: failed to load symbol 'pgraft_go_get_node_id': %s", error);
 		return -1;
 	}
 	
 	pgraft_go_version_ptr = (pgraft_go_version_func) dlsym(go_lib_handle, "pgraft_go_version");
 	if ((error = dlerror()) != NULL)
 	{
-		elog(ERROR, "pgraft: failed to load symbol 'pgraft_go_version': %s", error);
+		elog(WARNING, "pgraft: failed to load symbol 'pgraft_go_version': %s", error);
 		return -1;
 	}
 	
@@ -682,7 +712,7 @@ static int
 pgraft_go_check_version(void)
 {
 	const char *version;
-	char *expected_version = "1.0.0";
+	const char *expected_version = PGRAFT_VERSION;
 	
 	if (pgraft_go_version_ptr == NULL)
 	{
@@ -706,7 +736,12 @@ pgraft_go_check_version(void)
 	{
 		elog(LOG, "pgraft: version check passed - %s", version);
 	}
-	
+
+	/* The version string is a C.CString allocated on the C heap by the Go
+	 * layer; free it via the Go allocator to avoid a per-load leak. */
+	if (pgraft_go_free_string_ptr != NULL)
+		pgraft_go_free_string_ptr((char *) version);
+
 	return 0;
 }
 
@@ -734,36 +769,33 @@ pgraft_go_trigger_heartbeat(void)
 int
 pgraft_go_tick(void)
 {
-	typedef int (*pgraft_go_tick_func)(void);
-	static pgraft_go_tick_func tick_func = NULL;
-	static bool load_attempted = false;
-	char *error;
-	
+	char	   *error;
+
 	if (!pgraft_go_is_loaded())
-	{
 		return -1;
-	}
-	
-	if (tick_func == NULL && !load_attempted)
+
+	/*
+	 * Resolve once and cache in a file-scope pointer that
+	 * pgraft_go_reset_symbols() clears.  It used to be cached in a function
+	 * static, which unload/reload left dangling into the unmapped library -
+	 * and a one-shot "load_attempted" flag meant a single failed lookup
+	 * disabled ticking for the life of the process.
+	 */
+	if (pgraft_go_tick_ptr == NULL)
 	{
-		load_attempted = true;
 		dlerror();
-		tick_func = (pgraft_go_tick_func) dlsym(go_lib_handle, "pgraft_go_tick");
-		if (tick_func == NULL)
+		pgraft_go_tick_ptr = (pgraft_go_tick_func) dlsym(go_lib_handle, "pgraft_go_tick");
+		if (pgraft_go_tick_ptr == NULL)
 		{
 			error = dlerror();
-			elog(WARNING, "pgraft: failed to load pgraft_go_tick: %s", error ? error : "unknown error");
+			elog(WARNING, "pgraft: failed to load pgraft_go_tick: %s",
+				 error ? error : "unknown error");
 			return -1;
 		}
 		elog(LOG, "pgraft: pgraft_go_tick function loaded successfully");
 	}
-	
-	if (tick_func == NULL)
-	{
-		return -1;
-	}
-	
-	return tick_func();
+
+	return pgraft_go_tick_ptr();
 }
 
 int

@@ -4,6 +4,75 @@ Complete reference for all SQL functions, tables, and views provided by **pgraft
 
 ---
 
+## Privileges
+
+`CREATE EXTENSION pgraft` must be run by a superuser, because the
+extension's script creates C-language functions. Everything it creates
+lives in the `pgraft` schema, which is owned by the role that ran
+`CREATE EXTENSION`.
+
+**Schema.** Other roles have no `USAGE` on the `pgraft` schema until it
+is granted, and without it they cannot use any pgraft function or view,
+including those granted to `PUBLIC` below:
+
+```sql
+GRANT USAGE ON SCHEMA pgraft TO monitoring_role;
+```
+
+**Functions.** pgraft revokes `EXECUTE` on every function from `PUBLIC`
+and grants it back only on the read-only ones. Superusers can call
+everything. To let another role call a restricted function, grant it
+explicitly, for example:
+
+```sql
+GRANT EXECUTE ON FUNCTION pgraft.kv_put(text, text) TO app_writer;
+```
+
+| Function | Who can execute |
+|----------|-----------------|
+| `pgraft.get_cluster_status()` | `PUBLIC` |
+| `pgraft.get_nodes()` | `PUBLIC` |
+| `pgraft.get_nodes_from_raft()` | `PUBLIC` |
+| `pgraft.is_leader()` | `PUBLIC` |
+| `pgraft.get_leader()` | `PUBLIC` |
+| `pgraft.get_term()` | `PUBLIC` |
+| `pgraft.get_worker_state()` | `PUBLIC` |
+| `pgraft.get_version()` | `PUBLIC` |
+| `pgraft.get_queue_status()` | `PUBLIC` |
+| `pgraft.get_command_status()` | `PUBLIC` |
+| `pgraft.get_apply_queue_stats()` | `PUBLIC` |
+| `pgraft.get_applied_index()` | `PUBLIC` |
+| `pgraft.log_get_entry(bigint)` | `PUBLIC` |
+| `pgraft.log_get_stats()` | `PUBLIC` |
+| `pgraft.log_get_replication_status()` | `PUBLIC` |
+| `pgraft.kv_get(text)` | `PUBLIC` |
+| `pgraft.kv_exists(text)` | `PUBLIC` |
+| `pgraft.kv_list_keys()` | `PUBLIC` |
+| `pgraft.kv_get_stats()` | `PUBLIC` |
+| `pgraft.init()` | superuser, or granted roles |
+| `pgraft.add_node(integer, text, integer)` | superuser, or granted roles |
+| `pgraft.remove_node(integer)` | superuser, or granted roles |
+| `pgraft.set_debug(boolean)` | superuser, or granted roles |
+| `pgraft.test()` | superuser, or granted roles |
+| `pgraft.log_append(bigint, text)` | superuser, or granted roles |
+| `pgraft.log_commit(bigint)` | superuser, or granted roles |
+| `pgraft.log_apply(bigint)` | superuser, or granted roles |
+| `pgraft.log_sync_with_leader()` | superuser, or granted roles |
+| `pgraft.replicate_entry(text)` | superuser, or granted roles |
+| `pgraft.kv_put(text, text)` | superuser, or granted roles |
+| `pgraft.kv_delete(text)` | superuser, or granted roles |
+| `pgraft.kv_put_local(text, text)` | superuser, or granted roles |
+| `pgraft.kv_delete_local(text)` | superuser, or granted roles |
+| `pgraft.kv_compact()` | superuser, or granted roles |
+| `pgraft.kv_reset()` | superuser, or granted roles |
+| `pgraft.record_applied_index(bigint)` | superuser, or granted roles |
+
+**Views.** `SELECT` is granted to `PUBLIC` on every view. The views
+only call functions that `PUBLIC` can already execute, so this exposes
+nothing more. pgraft creates no tables.
+
+---
+
 ## Core Tables
 
 ### `pgraft.kv`
@@ -42,59 +111,72 @@ Maps Raft log index to PostgreSQL operation for debugging/recovery.
 
 ## Cluster Management Functions
 
-### `pgraft_init()`
-Initialize pgraft using GUC variables from `postgresql.conf`.
+### `pgraft.init()`
+Kept for compatibility. It does **not** start or configure raft: raft
+runs only in the pgraft background worker, which starts with the server
+when pgraft is in `shared_preload_libraries`, and takes its initial
+members from `pgraft.initial_cluster`. The function only reports
+whether the worker has initialized raft.
 
 ```sql
-SELECT pgraft_init();
+SELECT pgraft.init();
 ```
 
-**Returns:** `boolean` - `true` on success
+**Returns:** `boolean`
 
-!!! warning "Deprecated"
-    This function is deprecated. The extension now auto-initializes from `postgresql.conf` settings when loaded via `shared_preload_libraries`.
+Do not call it as part of setting up a cluster.
 
 ---
 
-### `pgraft_add_node(node_id integer, address text, port integer)`
-Add a node to the Raft cluster.
+### `pgraft.add_node(node_id integer, address text, port integer)`
+Add a member to a cluster that is already running. The initial members
+are not added this way; they come from `pgraft.initial_cluster`.
 
 ```sql
 -- Must be called on the leader
-SELECT pgraft_add_node(2, '192.168.1.102', 7002);
+SELECT pgraft.add_node(4, '192.168.1.104', 7001);
 ```
 
 **Parameters:**
-- `node_id` - Unique node identifier
-- `address` - IP address or hostname
-- `port` - Raft communication port
+- `node_id` - The new member's raft ID: its position in its own `pgraft.initial_cluster`
+- `address` - Host of the new member's raft peer listener
+- `port` - The new member's raft peer port (not its PostgreSQL port)
 
-**Returns:** `boolean` - `true` on success
+**Returns:** `boolean` - `true` once the change has been applied, `false`
+if it failed (a warning gives the reason), or `NULL` if no outcome was
+reported within 30 seconds; the change may still take effect, and
+`pgraft.command_status` shows it. Adding a node that is already a member
+returns `true`, so the call can be retried.
+
+The new member must be started with `pgraft.initial_cluster_state =
+'existing'`; see
+[Adding a Node](cluster-operations.md#adding-a-node).
 
 !!! note "Leader Only"
-    This function must be called on the leader node. It automatically replicates to all cluster members.
+    This function must be called on the leader node. The background worker proposes the change, which is replicated to all cluster members, and the function waits until it has been applied. On any other node it raises an error that names the current leader. Make one membership change at a time.
 
 ---
 
-### `pgraft_remove_node(node_id integer)`
+### `pgraft.remove_node(node_id integer)`
 Remove a node from the Raft cluster.
 
 ```sql
-SELECT pgraft_remove_node(3);
+SELECT pgraft.remove_node(3);
 ```
 
-**Returns:** `boolean` - `true` on success
+**Returns:** `boolean` - as for `add_node`. Removing a node that is not a
+member returns `true`.
 
 !!! warning "Leader Only"
-    Must be called on the leader node.
+    Must be called on the leader node. Like `add_node`, it waits until the change has been applied.
 
 ---
 
-### `pgraft_get_cluster_status()`
+### `pgraft.get_cluster_status()`
 Get comprehensive cluster status information.
 
 ```sql
-SELECT * FROM pgraft_get_cluster_status();
+SELECT * FROM pgraft.get_cluster_status();
 ```
 
 **Returns TABLE:**
@@ -112,11 +194,11 @@ SELECT * FROM pgraft_get_cluster_status();
 
 ---
 
-### `pgraft_get_nodes()`
+### `pgraft.get_nodes()`
 Get list of all nodes in the cluster.
 
 ```sql
-SELECT * FROM pgraft_get_nodes();
+SELECT * FROM pgraft.get_nodes();
 ```
 
 **Returns TABLE:**
@@ -130,66 +212,89 @@ SELECT * FROM pgraft_get_nodes();
 
 ---
 
-### `pgraft_get_nodes_from_raft()`
+### `pgraft.get_nodes_from_raft()`
 Get nodes directly from Raft cluster state (works on replicas).
 
 ```sql
-SELECT pgraft_get_nodes_from_raft();
+SELECT pgraft.get_nodes_from_raft();
 ```
 
-**Returns:** `text` - JSON array of nodes
+**Returns:** `text` - JSON array of nodes, one object per configured member
+
+| Field   | Type            | Description                                      |
+|---------|-----------------|--------------------------------------------------|
+| id      | integer         | Raft node ID                                     |
+| name    | string          | Member name from `pgraft.initial_cluster`        |
+| address | string          | Raft peer address                                |
+| active  | boolean or null | Whether the answering node considers it reachable |
+
+`active` describes what the node answering the query has itself observed, so
+its meaning depends on that node's role:
+
+- **On the leader** every follower answers heartbeats, so the flag is
+  authoritative: `true` if a Raft message arrived from the member within the
+  last election timeout, `false` otherwise.
+- **On any other node** the flag is `true` for the node itself and for a peer
+  heard from within the last election timeout, `false` for a leader that has
+  gone silent, and `null` for members the node cannot observe. A follower
+  exchanges messages only with the leader, so the other followers are normally
+  `null`.
+
+Ask the leader when you need to know which members are up. The list is read
+from a state file that the background worker refreshes about twice a second,
+so it can lag the cluster by that much.
 
 ---
 
-### `pgraft_is_leader()`
+### `pgraft.is_leader()`
 Check if current node is the Raft leader.
 
 ```sql
-SELECT pgraft_is_leader();
+SELECT pgraft.is_leader();
 ```
 
 **Returns:** `boolean` - `true` if leader, `false` otherwise
 
 ---
 
-### `pgraft_get_leader()`
+### `pgraft.get_leader()`
 Get the current leader's node ID.
 
 ```sql
-SELECT pgraft_get_leader();
+SELECT pgraft.get_leader();
 ```
 
 **Returns:** `bigint` - Leader node ID (0 if no leader)
 
 ---
 
-### `pgraft_get_term()`
+### `pgraft.get_term()`
 Get the current Raft term.
 
 ```sql
-SELECT pgraft_get_term();
+SELECT pgraft.get_term();
 ```
 
 **Returns:** `bigint` - Current term number
 
 ---
 
-### `pgraft_get_worker_state()`
+### `pgraft.get_worker_state()`
 Get background worker status information.
 
 ```sql
-SELECT pgraft_get_worker_state();
+SELECT pgraft.get_worker_state();
 ```
 
 **Returns:** `text` - JSON object with worker state
 
 ---
 
-### `pgraft_get_version()`
+### `pgraft.get_version()`
 Get pgraft extension version.
 
 ```sql
-SELECT pgraft_get_version();
+SELECT pgraft.get_version();
 ```
 
 **Returns:** `text` - Version string
@@ -198,115 +303,123 @@ SELECT pgraft_get_version();
 
 ## Diagnostic & Debug Functions
 
-### `pgraft_test()`
+### `pgraft.test()`
 Run internal diagnostic tests.
 
 ```sql
-SELECT pgraft_test();
+SELECT pgraft.test();
 ```
 
 **Returns:** `boolean` - Test result
 
 ---
 
-### `pgraft_set_debug(enabled boolean)`
+### `pgraft.set_debug(enabled boolean)`
 Enable or disable debug logging.
 
 ```sql
-SELECT pgraft_set_debug(true);
+SELECT pgraft.set_debug(true);
 ```
 
-**Returns:** `void`
+**Returns:** `boolean` — the setting now in effect.
 
 ---
 
 ## Log Replication Functions
 
-### `pgraft_log_append(term bigint, data text)`
+### `pgraft.log_append(term bigint, data text)`
 Append an entry to the Raft log.
 
 ```sql
-SELECT pgraft_log_append(1, 'test data');
+SELECT pgraft.log_append(1, 'test data');
 ```
 
-**Returns:** `bigint` - Log index
+**Returns:** `boolean` - Log index
 
 ---
 
-### `pgraft_log_commit(index bigint)`
+### `pgraft.log_commit(index bigint)`
 Mark a log entry as committed.
 
 ```sql
-SELECT pgraft_log_commit(100);
+SELECT pgraft.log_commit(100);
 ```
 
 **Returns:** `boolean`
 
 ---
 
-### `pgraft_log_apply(index bigint)`
+### `pgraft.log_apply(index bigint)`
 Apply a committed log entry.
 
 ```sql
-SELECT pgraft_log_apply(100);
+SELECT pgraft.log_apply(100);
 ```
 
 **Returns:** `boolean`
 
 ---
 
-### `pgraft_log_get_entry(index bigint)`
+### `pgraft.log_get_entry(index bigint)`
 Get a specific log entry.
 
 ```sql
-SELECT pgraft_log_get_entry(100);
+SELECT pgraft.log_get_entry(100);
 ```
 
 **Returns:** `text` - JSON object with entry data
 
 ---
 
-### `pgraft_log_get_stats()`
+### `pgraft.log_get_stats()`
 Get log replication statistics.
 
 ```sql
-SELECT * FROM pgraft_log_get_stats();
+SELECT * FROM pgraft.log_get_stats();
 ```
 
 **Returns TABLE:**
 
-| Column           | Type   | Description              |
-|------------------|--------|--------------------------|
-| total_entries    | bigint | Total log entries        |
-| committed_index  | bigint | Last committed index     |
-| applied_index    | bigint | Last applied index       |
-| snapshot_index   | bigint | Last snapshot index      |
+| Column        | Type   | Description                              |
+|---------------|--------|------------------------------------------|
+| log_size      | bigint | Entries currently in the log             |
+| last_index    | bigint | Index of the newest entry                |
+| commit_index  | bigint | Highest index known to be committed      |
+| last_applied  | bigint | Highest index applied to PostgreSQL      |
+| replicated    | bigint | Entries replicated to followers          |
+| committed     | bigint | Entries committed                        |
+| applied       | bigint | Entries applied                          |
+| errors        | bigint | Errors encountered while applying        |
 
 ---
 
-### `pgraft_log_get_replication_status()`
+### `pgraft.log_get_replication_status()`
 Get replication status for all nodes.
 
 ```sql
-SELECT * FROM pgraft_log_get_replication_status();
+SELECT * FROM pgraft.log_get_replication_status();
 ```
 
 **Returns TABLE:**
 
-| Column        | Type    | Description                  |
-|---------------|---------|------------------------------|
-| node_id       | integer | Node ID                      |
-| match_index   | bigint  | Highest replicated index     |
-| next_index    | bigint  | Next index to send           |
-| is_active     | boolean | Is node active?              |
+| Column        | Type   | Description                              |
+|---------------|--------|------------------------------------------|
+| log_size      | bigint | Entries currently in the log             |
+| last_index    | bigint | Index of the newest entry                |
+| commit_index  | bigint | Highest index known to be committed      |
+| last_applied  | bigint | Highest index applied to PostgreSQL      |
+| replicated    | bigint | Entries replicated to followers          |
+| committed     | bigint | Entries committed                        |
+| applied       | bigint | Entries applied                          |
+| errors        | bigint | Errors encountered while applying        |
 
 ---
 
-### `pgraft_log_sync_with_leader()`
+### `pgraft.log_sync_with_leader()`
 Synchronize log with leader (follower only).
 
 ```sql
-SELECT pgraft_log_sync_with_leader();
+SELECT pgraft.log_sync_with_leader();
 ```
 
 **Returns:** `boolean`
@@ -315,99 +428,110 @@ SELECT pgraft_log_sync_with_leader();
 
 ## Key-Value Store Functions
 
-### `pgraft_kv_put(key text, value text)`
+### `pgraft.kv_put(key text, value text)`
 Store a key-value pair (Raft-replicated).
 
 ```sql
-SELECT pgraft_kv_put('config/setting', 'value123');
+SELECT pgraft.kv_put('config/setting', 'value123');
 ```
 
-**Returns:** `boolean` - `true` on success
+**Returns:** `true` when the operation has been committed and applied on the
+leader, `false` on a known rejection, or SQL `NULL` when pgraft has not
+confirmed the operation within ten seconds. A timed-out operation can still
+be applied; use the client ID shown in the warning to check
+`pgraft.command_status`.
 
 !!! note "Leader Only"
     Must be called on the leader node.
 
 ---
 
-### `pgraft_kv_get(key text)`
+### `pgraft.kv_get(key text)`
 Retrieve a value by key.
 
 ```sql
-SELECT pgraft_kv_get('config/setting');
+SELECT pgraft.kv_get('config/setting');
 ```
 
 **Returns:** `text` - Value or NULL if not found
 
 ---
 
-### `pgraft_kv_delete(key text)`
+### `pgraft.kv_delete(key text)`
 Delete a key-value pair (Raft-replicated).
 
 ```sql
-SELECT pgraft_kv_delete('config/setting');
+SELECT pgraft.kv_delete('config/setting');
 ```
 
-**Returns:** `boolean`
+**Returns:** the same outcomes as `pgraft.kv_put()`. Deleting a missing
+key is a successful no-op once the operation has been committed and applied.
 
 !!! note "Leader Only"
     Must be called on the leader node.
 
 ---
 
-### `pgraft_kv_exists(key text)`
+### `pgraft.kv_exists(key text)`
 Check if a key exists.
 
 ```sql
-SELECT pgraft_kv_exists('config/setting');
+SELECT pgraft.kv_exists('config/setting');
 ```
 
 **Returns:** `boolean`
 
 ---
 
-### `pgraft_kv_list_keys()`
+### `pgraft.kv_list_keys()`
 List all keys in the store.
 
 ```sql
-SELECT pgraft_kv_list_keys();
+SELECT pgraft.kv_list_keys();
 ```
 
-**Returns:** `SETOF text` - List of keys
+**Returns:** `text` — a JSON array of keys. - List of keys
 
 ---
 
-### `pgraft_kv_get_stats()`
+### `pgraft.kv_get_stats()`
 Get key-value store statistics.
 
 ```sql
-SELECT * FROM pgraft_kv_get_stats();
+SELECT * FROM pgraft.kv_get_stats();
 ```
 
 **Returns TABLE:**
 
-| Column       | Type    | Description           |
-|--------------|---------|----------------------|
-| total_keys   | bigint  | Total keys           |
-| total_size   | bigint  | Total size in bytes  |
+| Column             | Type    | Description                             |
+|--------------------|---------|-----------------------------------------|
+| num_entries        | integer | Entries in the store, live and deleted  |
+| total_operations   | bigint  | Operations served since startup         |
+| last_applied_index | bigint  | Raft index of the last applied write    |
+| puts               | bigint  | Puts served                             |
+| deletes            | bigint  | Deletes served                          |
+| gets               | bigint  | Gets served                             |
+| active_entries     | integer | Live entries                            |
+| deleted_entries    | integer | Entries tombstoned, awaiting compaction |
 
 ---
 
-### `pgraft_kv_compact()`
+### `pgraft.kv_compact()`
 Compact the key-value store.
 
 ```sql
-SELECT pgraft_kv_compact();
+SELECT pgraft.kv_compact();
 ```
 
 **Returns:** `boolean`
 
 ---
 
-### `pgraft_kv_reset()`
+### `pgraft.kv_reset()`
 Reset/clear the key-value store.
 
 ```sql
-SELECT pgraft_kv_reset();
+SELECT pgraft.kv_reset();
 ```
 
 **Returns:** `boolean`
@@ -419,75 +543,194 @@ SELECT pgraft_kv_reset();
 
 ## Internal Functions
 
-### `pgraft_replicate_entry(entry_data text)`
+### `pgraft.replicate_entry(entry_data text)`
 Replicate a log entry (internal use).
 
 ```sql
-SELECT pgraft_replicate_entry('{"type":"config","data":"..."}');
+SELECT pgraft.replicate_entry('{"type":"config","data":"..."}');
 ```
 
 **Returns:** `boolean`
 
 ---
 
-### `pgraft_kv_put_local(key text, value text)`
+### `pgraft.kv_put_local(key text, value text)`
 Put key-value locally without replication (internal use).
 
 ```sql
-SELECT pgraft_kv_put_local('local/cache', 'value');
+SELECT pgraft.kv_put_local('local/cache', 'value');
 ```
 
-**Returns:** `void`
+**Returns:** `boolean`
 
 ---
 
-### `pgraft_kv_delete_local(key text)`
+### `pgraft.kv_delete_local(key text)`
 Delete key locally without replication (internal use).
 
 ```sql
-SELECT pgraft_kv_delete_local('local/cache');
+SELECT pgraft.kv_delete_local('local/cache');
 ```
 
-**Returns:** `void`
+**Returns:** `boolean`
 
 ---
 
-### `pgraft_get_applied_index()`
+### `pgraft.get_applied_index()`
 Get the last applied log index.
 
 ```sql
-SELECT pgraft_get_applied_index();
+SELECT pgraft.get_applied_index();
 ```
 
 **Returns:** `bigint`
 
 ---
 
-### `pgraft_record_applied_index(index bigint)`
+### `pgraft.record_applied_index(index bigint)`
 Record that a log index has been applied.
 
 ```sql
-SELECT pgraft_record_applied_index(100);
+SELECT pgraft.record_applied_index(100);
 ```
 
 **Returns:** `void`
 
 ---
 
-### `pgraft_get_queue_status()`
+### `pgraft.get_queue_status()`
 Get message queue status.
 
 ```sql
-SELECT * FROM pgraft_get_queue_status();
+SELECT * FROM pgraft.get_queue_status();
 ```
 
 **Returns TABLE:**
 
-| Column         | Type    | Description              |
-|----------------|---------|--------------------------|
-| pending_msgs   | integer | Pending messages         |
-| processed_msgs | bigint  | Processed messages       |
-| queue_full     | boolean | Is queue full?           |
+| Column       | Type    | Description                                  |
+|--------------|---------|----------------------------------------------|
+| cmd_position | integer | Position of the command in the queue          |
+| command_type | integer | Command kind (add node, remove node, log)     |
+| node_id      | integer | Node the command refers to, if any            |
+| address      | text    | Node address, for membership commands         |
+| port         | integer | Node port, for membership commands            |
+| log_data     | text    | Payload, for log commands                     |
+
+---
+
+### `pgraft.get_command_status()`
+Commands waiting in the background worker's queue and the ones it
+processed most recently, with their outcome. Also available as the view
+`pgraft.command_status`.
+
+```sql
+SELECT * FROM pgraft.command_status WHERE client_id = 'pg_12345_7';
+```
+
+**Returns TABLE:**
+
+| Column        | Type    | Description |
+|---------------|---------|-------------|
+| command_id    | bigint  | Unique id of the command |
+| command_type  | text    | `add_node`, `remove_node`, `kv_put`, `kv_delete`, ... |
+| status        | text    | `pending`, `processing`, `proposed` (handed to raft), `applied` or `failed` |
+| queued        | boolean | `true` while the command is still waiting in the queue |
+| node_id       | integer | Node, for membership commands |
+| key           | text    | Key, for key/value commands |
+| client_id     | text    | Id named in the warning when `kv_put`, `kv_delete`, `add_node` or `remove_node` returns `NULL` |
+| error_message | text    | Why the command failed |
+
+---
+
+### `pgraft.get_apply_queue_stats()`
+Health of the path that applies committed raft entries on this node.
+Counters are since server start. Also available as the view
+`pgraft.apply_queue_status`.
+
+```sql
+SELECT queue_depth, retry_index, retry_attempts FROM pgraft.apply_queue_status;
+```
+
+**Returns:** one row with `queue_depth`, `queue_capacity`,
+`entries_enqueued`, `entries_dequeued`, `dropped_queue_full`,
+`dropped_too_large`, `dropped_no_worker`, `entries_rejected`,
+`last_applied_index`, `retry_index`, `retry_attempts` and
+`command_queue_depth`. `retry_index` is the entry the worker is retrying
+after a failure (`NULL` if none); no later entry is applied until it
+succeeds.
+
+---
+
+## Views
+
+Every view lives in the `pgraft` schema and is readable by `PUBLIC`; see
+[Privileges](#privileges).
+
+### etcd-compatible
+
+These present the cluster in the shape `etcdctl` reports it, so tooling written
+against etcd needs little or no translation.
+
+| View | Corresponds to |
+|---|---|
+| `pgraft.member_list` | `etcdctl member list` — one row per member, marked `leader`, `follower` or `unavailable` |
+| `pgraft.member_list_legacy` | the same listing, built from `pgraft.get_nodes()` rather than the Raft state file |
+| `pgraft.member_details` | per-member detail: id, name, peer and client URLs, leader and learner flags |
+| `pgraft.endpoint_status` | `etcdctl endpoint status` |
+| `pgraft.endpoint_health` | `etcdctl endpoint health` |
+| `pgraft.cluster_info` | cluster identity, member count and current leader |
+
+In `pgraft.endpoint_status` and `pgraft.cluster_info`, `"raftIndex"` is
+NULL: pgraft does not expose the last entry in the Raft log to SQL. Use
+`"raftAppliedIndex"` for the last entry applied locally. The `last_index`
+in `pgraft.log_get_stats()` describes the separate log used by the legacy
+`pgraft.log_append()` function.
+
+```sql
+SELECT * FROM pgraft.member_list;
+
+ memberID |    peerURLs     |   clientURLs    |  status
+----------+-----------------+-----------------+----------
+ 1        | 10.0.0.1:7001   | 10.0.0.1:7001   | follower
+ 2        | 10.0.0.2:7002   | 10.0.0.2:7002   | leader
+ 3        | 10.0.0.3:7003   | 10.0.0.3:7003   | unavailable
+```
+
+`unavailable` means the `active` flag from `pgraft.get_nodes_from_raft()` is
+`false`. A member whose flag is `null` is listed as `follower`, so run this on
+the leader to see which members are really down; a follower can only tell you
+about itself and the leader.
+
+### Cluster state
+
+Built directly on the status functions above, for monitoring queries that want
+a single row rather than a function call.
+
+| View | Contents |
+|---|---|
+| `pgraft.cluster_state` | `pgraft.get_cluster_status()` joined with this node's address and worker state |
+| `pgraft.cluster_overview` | the same, trimmed to what a dashboard needs |
+| `pgraft.worker_status` | `worker_state`, `is_running` |
+| `pgraft.nodes` | `pgraft.get_nodes()` plus the current term and state |
+| `pgraft.log_status` | log size and the commit/applied indexes |
+| `pgraft.kv_store_status` | key/value store health, derived from `pgraft.kv_get_stats()` |
+| `pgraft.command_status` | `pgraft.get_command_status()`: queued commands and the outcome of recent ones |
+| `pgraft.apply_queue_status` | `pgraft.get_apply_queue_stats()`: health of the path that applies committed entries |
+
+```sql
+-- Is this node healthy and following a leader?
+SELECT worker_state, is_running FROM pgraft.worker_status;
+
+-- One row summarising the cluster
+SELECT * FROM pgraft.cluster_overview;
+```
+
+!!! note "Removed in 2.0"
+    The 1.0 views `endpoint_hashkv`, `cluster_health`, `alarm_list`,
+    `auth_status`, `kv_status`, `watch_status` and `snapshot_status`
+    reported fixed values rather than the cluster's real state, and are
+    gone. Use `pgraft.endpoint_health`, `pgraft.kv_store_status` and
+    `pgraft.apply_queue_status` instead.
 
 ---
 
@@ -502,59 +745,59 @@ SELECT
     state,
     leader_id,
     num_nodes
-FROM pgraft_get_cluster_status();
+FROM pgraft.get_cluster_status();
 
 -- Verify all nodes are present
-SELECT * FROM pgraft_get_nodes();
+SELECT * FROM pgraft.get_nodes();
 ```
 
 ### Store and Retrieve Data
 
 ```sql
 -- On leader: Store configuration
-SELECT pgraft_kv_put('app/config', '{"timeout":30,"retries":3}');
+SELECT pgraft.kv_put('app/config', '{"timeout":30,"retries":3}');
 
 -- On any node: Retrieve configuration
-SELECT pgraft_kv_get('app/config');
+SELECT pgraft.kv_get('app/config');
 ```
 
 ### Monitor Replication
 
 ```sql
 -- Check replication status
-SELECT * FROM pgraft_log_get_replication_status();
+SELECT * FROM pgraft.log_get_replication_status();
 
 -- View log statistics
-SELECT * FROM pgraft_log_get_stats();
+SELECT * FROM pgraft.log_get_stats();
 ```
 
 ---
 
 ## Function Categories
 
-| Category             | Functions                                                          |
-|----------------------|--------------------------------------------------------------------|
-| Cluster Management   | `pgraft_init`, `pgraft_add_node`, `pgraft_remove_node`           |
-| Status & Monitoring  | `pgraft_get_cluster_status`, `pgraft_get_nodes`, `pgraft_is_leader` |
-| Log Replication      | `pgraft_log_*` functions                                           |
-| Key-Value Store      | `pgraft_kv_*` functions                                            |
-| Diagnostics          | `pgraft_test`, `pgraft_set_debug`, `pgraft_get_queue_status`     |
+| Category             | Functions                                                              |
+|----------------------|------------------------------------------------------------------------|
+| Cluster Management   | `pgraft.add_node`, `pgraft.remove_node` (`pgraft.init` is compatibility only) |
+| Status & Monitoring  | `pgraft.get_cluster_status`, `pgraft.get_nodes`, `pgraft.is_leader`    |
+| Log Replication      | `pgraft.log_*` functions                                               |
+| Key-Value Store      | `pgraft.kv_*` functions                                                |
+| Diagnostics          | `pgraft.test`, `pgraft.set_debug`, `pgraft.get_queue_status`           |
 
 ---
 
 ## Best Practices
 
-1. **Leader-Only Operations**: Always check `pgraft_is_leader()` before calling functions that modify cluster state
+1. **Leader-Only Operations**: Always check `pgraft.is_leader()` before calling functions that modify cluster state
 2. **Read Operations**: Can be performed on any node (leader or follower)
 3. **Error Handling**: Wrap cluster operations in exception handlers
-4. **Monitoring**: Regularly check `pgraft_get_cluster_status()` and `pgraft_log_get_replication_status()`
+4. **Monitoring**: Regularly check `pgraft.get_cluster_status()` and `pgraft.log_get_replication_status()`
 
 ```sql
 -- Example: Safe node addition
 DO $$
 BEGIN
-    IF pgraft_is_leader() THEN
-        PERFORM pgraft_add_node(4, '192.168.1.104', 7004);
+    IF pgraft.is_leader() THEN
+        PERFORM pgraft.add_node(4, '192.168.1.104', 7001);
         RAISE NOTICE 'Node added successfully';
     ELSE
         RAISE EXCEPTION 'Must run on leader node';

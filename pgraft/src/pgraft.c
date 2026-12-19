@@ -15,16 +15,28 @@
 #include "miscadmin.h"
 #include "storage/shmem.h"
 #include "storage/ipc.h"
+#include "storage/lwlock.h"
+#include "storage/fd.h"
+#include "lib/stringinfo.h"
 #include "utils/elog.h"
 #include "utils/builtins.h"
 #include "postmaster/bgworker.h"
+#include "postmaster/interrupt.h"
+#include "tcop/tcopprot.h"
 #include "access/xact.h"
 #include "access/xlog.h"
 #include "storage/proc.h"
+#include "storage/latch.h"
+#include "libpq/pqsignal.h"
+#include "utils/guc.h"
 #include "utils/ps_status.h"
+#include "utils/wait_event.h"
+#include "utils/timestamp.h"
+#include "utils/memutils.h"
 #include <time.h>
 #include <unistd.h>
 
+#include "../include/pgraft.h"
 #include "../include/pgraft_core.h"
 #include "../include/pgraft_go.h"
 #include "../include/pgraft_state.h"
@@ -37,12 +49,14 @@
 
 /* Function declarations */
 /* Forward declarations */
-static int pgraft_init_system(int node_id, const char *address, int port);
 static int pgraft_add_node_system(int node_id, const char *address, int port);
 static int pgraft_remove_node_system(int node_id);
 static int pgraft_log_append_system(const char *log_data, int log_index);
 static int pgraft_log_commit_system(int log_index);
 static int pgraft_log_apply_system(int log_index);
+static void pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *state);
+static void pgraft_worker_apply_committed(void);
+static void pgraft_worker_report_drops(pgraft_worker_state_t *state);
 /* Function declaration moved to header */
 
 /* Extension cleanup function */
@@ -50,14 +64,25 @@ void _PG_fini(void);
 
 PG_MODULE_MAGIC;
 
-/* Extension version */
-#define PGRAFT_VERSION "1.0.0"
+/* Worker loop cadence: one Raft tick every 100ms (matches the Go tick math). */
+#define PGRAFT_WORKER_NAP_MS 100
+
+/* Emit periodic worker diagnostics roughly once a minute. */
+#define PGRAFT_WORKER_REPORT_TICKS 600
 
 /* Shared memory request hook (PG15+) */
 #if PG_VERSION_NUM >= 150000
 static shmem_request_hook_type prev_shmem_request_hook = NULL;
 #endif
 static shmem_startup_hook_type prev_shmem_startup_hook = NULL;
+
+/*
+ * Background worker state in shared memory.  Set once by
+ * pgraft_worker_init_shared_memory() from the shmem startup hook; inherited by
+ * every forked child, and re-established per backend under EXEC_BACKEND
+ * because the hook runs again there.
+ */
+static pgraft_worker_state_t *g_worker_state = NULL;
 
 /*
  * Shared memory request hook (PG15+)
@@ -85,6 +110,10 @@ pgraft_shmem_request_hook(void)
 	/* Request shared memory for background worker state */
 	RequestAddinShmemSpace(sizeof(pgraft_worker_state_t));
 	
+	/* LWLocks for the key/value store and the shared-memory log */
+	RequestNamedLWLockTranche("pgraft_kv", 2);
+	RequestNamedLWLockTranche("pgraft_log", 1);
+
 	elog(LOG, "pgraft: shared memory request hook completed");
 }
 #endif
@@ -96,15 +125,39 @@ pgraft_shmem_request_hook(void)
 static void
 pgraft_shmem_startup_hook(void)
 {
+	/*
+	 * Chain to whoever installed a startup hook before us.  Without this,
+	 * every extension listed earlier in shared_preload_libraries silently
+	 * loses its shared memory initialization: our hook becomes the head of
+	 * the chain and theirs is never reached, so they go on to dereference
+	 * memory that was never set up.  The request hook above already chains;
+	 * this one must too, or the pair is asymmetric and the request half is
+	 * the only reason the segment is even the right size.
+	 */
+	if (prev_shmem_startup_hook)
+		prev_shmem_startup_hook();
+
 	elog(LOG, "pgraft: shared memory startup hook called");
-	
-	/* Initialize shared memory structures */
+
+	/*
+	 * Every ShmemInitStruct() below follows the "look it up, and initialize it
+	 * if we created it" pattern, which is only safe while AddinShmemInitLock
+	 * is held exclusively.  Without it two processes can race: one gets
+	 * found == false and starts initializing while the other gets
+	 * found == true and immediately uses a spinlock that SpinLockInit() has
+	 * not reached yet.
+	 */
+	LWLockAcquire(AddinShmemInitLock, LW_EXCLUSIVE);
+
 	pgraft_core_init_shared_memory();
+	pgraft_state_init_shared_memory();
 	pgraft_go_init_shared_memory();
 	pgraft_log_init_shared_memory();
 	pgraft_kv_init_shared_memory();
 	pgraft_worker_init_shared_memory();
-	
+
+	LWLockRelease(AddinShmemInitLock);
+
 	elog(LOG, "pgraft: all shared memory structures initialized");
 }
 
@@ -114,7 +167,22 @@ pgraft_shmem_startup_hook(void)
 void
 _PG_init(void)
 {
-	elog(INFO, "pgraft: initializing extension version %s", PGRAFT_VERSION);
+	/*
+	 * pgraft needs shared memory and a background worker, and both can only
+	 * be set up while the postmaster is loading shared_preload_libraries.
+	 * Loaded any later (CREATE EXTENSION, LOAD, a function call) there is no
+	 * shared memory to attach to, and registering a dynamic worker from here
+	 * only produced a chain of workers, each loading the library, registering
+	 * yet another worker and then failing, until max_worker_processes was
+	 * exhausted.  Refuse instead, and say what to do about it.
+	 */
+	if (!process_shared_preload_libraries_in_progress)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("pgraft must be loaded via shared_preload_libraries"),
+				 errhint("Add pgraft to shared_preload_libraries in postgresql.conf and restart the server.")));
+
+	elog(LOG, "pgraft: initializing extension version %s", PGRAFT_VERSION);
 
 	/* Install shared memory request hook (PG15+) */
 #if PG_VERSION_NUM >= 150000
@@ -128,6 +196,8 @@ _PG_init(void)
 	RequestAddinShmemSpace(sizeof(pgraft_log_state_t));
 	RequestAddinShmemSpace(sizeof(pgraft_kv_store_t));
 	RequestAddinShmemSpace(sizeof(pgraft_worker_state_t));
+	RequestNamedLWLockTranche("pgraft_kv", 2);
+	RequestNamedLWLockTranche("pgraft_log", 1);
 	elog(LOG, "pgraft: shared memory requested (PG < 15)");
 #endif
 
@@ -144,19 +214,19 @@ _PG_init(void)
 	pgraft_register_worker();
 	elog(LOG, "pgraft: background worker registration completed");
 
-	elog(INFO, "pgraft: extension initialized successfully");
+	elog(LOG, "pgraft: extension initialized successfully");
 }
 
 /*
- * Register the background worker
+ * Register the background worker.  Only called from _PG_init() while
+ * shared_preload_libraries is being processed.
  */
 void
 pgraft_register_worker(void)
 {
 	BackgroundWorker worker;
-	BackgroundWorkerHandle *handle = NULL;
-	BgwHandleStatus status;
-	pid_t pid;
+
+	Assert(process_shared_preload_libraries_in_progress);
 
 	memset(&worker, 0, sizeof(BackgroundWorker));
 
@@ -172,36 +242,498 @@ pgraft_register_worker(void)
 	snprintf(worker.bgw_name, BGW_MAXLEN, "pgraft worker");
 	snprintf(worker.bgw_type, BGW_MAXLEN, "pgraft");
 	worker.bgw_main_arg = (Datum) 0;
+	worker.bgw_notify_pid = 0;
 
-	if (process_shared_preload_libraries_in_progress)
+	RegisterBackgroundWorker(&worker);
+	elog(LOG, "pgraft: background worker registered (will start after consistent state)");
+}
+
+/*
+ * Exit callback for the background worker.
+ *
+ * Once the worker is gone nothing keeps the leader and term in shared memory
+ * or in cluster_state.json current, yet SQL functions would go on reporting
+ * them.  Clear the shared state and remove the file, so that a dead worker's
+ * last leader is not reported as the current one.
+ */
+static void
+pgraft_worker_on_exit(int code, Datum arg)
+{
+	pgraft_cluster_t *cluster;
+	const char *data_dir;
+	char		filepath[MAXPGPATH];
+
+	(void) code;
+	(void) arg;
+
+	cluster = pgraft_core_get_shared_memory();
+	SpinLockAcquire(&cluster->mutex);
+	cluster->leader_id = -1;
+	cluster->initialized = false;
+	strlcpy(cluster->state, "stopped", sizeof(cluster->state));
+	SpinLockRelease(&cluster->mutex);
+
+	pgraft_worker_get_state()->status = WORKER_STATUS_STOPPED;
+
+	data_dir = GetConfigOption("pgraft.data_dir", false, false);
+	if (data_dir)
 	{
-		/* Register worker during preload but start it later to avoid multithreading issues */
-		worker.bgw_start_time = BgWorkerStart_ConsistentState;
-		worker.bgw_notify_pid = 0;
-		RegisterBackgroundWorker(&worker);
-		elog(LOG, "pgraft: background worker registered during preload (will start after consistent state)");
+		snprintf(filepath, sizeof(filepath), "%s/cluster_state.json", data_dir);
+		(void) unlink(filepath);
+	}
+}
+
+/*
+ * Carry out one command taken from the command queue and record its outcome
+ * in the status buffer.  Called by the worker inside PG_TRY.
+ */
+static void
+pgraft_worker_process_command(pgraft_command_t *cmd, pgraft_worker_state_t *state)
+{
+	switch (cmd->type)
+	{
+		case COMMAND_ADD_NODE:
+			/*
+			 * pgraft_add_node_system returns once the configuration change has
+			 * been applied here, so success means the change is in effect.
+			 */
+			if (pgraft_add_node_system(cmd->node_id, cmd->address, cmd->port) != 0)
+			{
+				cmd->status = COMMAND_STATUS_FAILED;
+				snprintf(cmd->error_message, sizeof(cmd->error_message), 
+						"Failed to add node %d to pgraft system", cmd->node_id);
+			}
+			else
+				cmd->status = COMMAND_STATUS_APPLIED;
+			pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
+			break;
+			
+		case COMMAND_REMOVE_NODE:
+			if (pgraft_remove_node_system(cmd->node_id) != 0)
+			{
+				cmd->status = COMMAND_STATUS_FAILED;
+				snprintf(cmd->error_message, sizeof(cmd->error_message), 
+						"Failed to remove node %d from pgraft system", cmd->node_id);
+			}
+			else
+				cmd->status = COMMAND_STATUS_APPLIED;
+			pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
+			break;
+			
+		case COMMAND_LOG_APPEND:
+			if (pgraft_log_append_system(cmd->log_data, cmd->log_index) != 0)
+			{
+				cmd->status = COMMAND_STATUS_FAILED;
+				snprintf(cmd->error_message, sizeof(cmd->error_message), 
+						"Failed to append log entry at index %d", cmd->log_index);
+			}
+			else
+			{
+				cmd->status = COMMAND_STATUS_COMPLETED;
+			}
+			pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
+			break;
+			
+		case COMMAND_LOG_COMMIT:
+			if (pgraft_log_commit_system(cmd->log_index) != 0)
+			{
+				cmd->status = COMMAND_STATUS_FAILED;
+				snprintf(cmd->error_message, sizeof(cmd->error_message), 
+						"Failed to commit log entry at index %d", cmd->log_index);
+			}
+			else
+			{
+				cmd->status = COMMAND_STATUS_COMPLETED;
+			}
+			pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
+			break;
+			
+		case COMMAND_LOG_APPLY:
+			if (pgraft_log_apply_system(cmd->log_index) != 0)
+			{
+				cmd->status = COMMAND_STATUS_FAILED;
+				snprintf(cmd->error_message, sizeof(cmd->error_message), 
+						"Failed to apply log entry at index %d", cmd->log_index);
+			}
+			else
+			{
+				cmd->status = COMMAND_STATUS_COMPLETED;
+			}
+			pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
+			break;
+			
+		case COMMAND_KV_PUT:
+			{
+				char json_data[2048];
+				int result;
+				
+				elog(LOG, "pgraft: processing COMMAND_KV_PUT for key=%s", cmd->kv_key);
+				
+				if (pgraft_go_is_loaded())
+				{
+					/* Create JSON data for Raft replication using json-c */
+					if (pgraft_json_create_kv_operation(PGRAFT_KV_PUT, cmd->kv_key, cmd->kv_value, cmd->kv_client_id, json_data, sizeof(json_data)) != 0) {
+						/* Fail just this command; do NOT elog(ERROR) here,
+						 * which would abort (and restart) the whole worker. */
+						cmd->status = COMMAND_STATUS_FAILED;
+						snprintf(cmd->error_message, sizeof(cmd->error_message),
+								"Failed to create JSON for KV PUT operation");
+						elog(WARNING, "pgraft: %s", cmd->error_message);
+						pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
+						break;
+					}
+
+					elog(LOG, "pgraft: calling pgraft_go_append_log with data=%s", json_data);
+					
+					/* Replicate through Raft */
+					result = pgraft_go_append_log(json_data, strlen(json_data));
+					
+					elog(LOG, "pgraft: pgraft_go_append_log returned result=%d", result);
+					
+					if (result < 0)
+					{
+						cmd->status = COMMAND_STATUS_FAILED;
+						snprintf(cmd->error_message, sizeof(cmd->error_message), 
+								"Failed to replicate KV PUT operation through Raft (result=%d)", result);
+						elog(WARNING, "pgraft: %s", cmd->error_message);
+					}
+					else
+					{
+						cmd->status = COMMAND_STATUS_COMPLETED;
+						elog(LOG, "pgraft: KV PUT operation successfully replicated");
+					}
+				}
+				else
+				{
+					cmd->status = COMMAND_STATUS_FAILED;
+					snprintf(cmd->error_message, sizeof(cmd->error_message), 
+							"Go layer not loaded, cannot replicate KV operation");
+					elog(WARNING, "pgraft: %s", cmd->error_message);
+				}
+				pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
+			}
+			break;
+			
+		case COMMAND_KV_DELETE:
+			{
+				char json_data[2048];
+				int result;
+				
+				elog(LOG, "pgraft: processing COMMAND_KV_DELETE for key=%s", cmd->kv_key);
+				
+				if (pgraft_go_is_loaded())
+				{
+					/* Create JSON data for Raft replication using json-c */
+					if (pgraft_json_create_kv_operation(PGRAFT_KV_DELETE, cmd->kv_key, NULL, cmd->kv_client_id, json_data, sizeof(json_data)) != 0) {
+						/* Fail just this command; do NOT elog(ERROR) here,
+						 * which would abort (and restart) the whole worker. */
+						cmd->status = COMMAND_STATUS_FAILED;
+						snprintf(cmd->error_message, sizeof(cmd->error_message),
+								"Failed to create JSON for KV DELETE operation");
+						elog(WARNING, "pgraft: %s", cmd->error_message);
+						pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
+						break;
+					}
+
+					elog(LOG, "pgraft: calling pgraft_go_append_log with data=%s", json_data);
+					
+					/* Replicate through Raft */
+					result = pgraft_go_append_log(json_data, strlen(json_data));
+					
+					elog(LOG, "pgraft: pgraft_go_append_log returned result=%d", result);
+					
+					if (result < 0)
+					{
+						cmd->status = COMMAND_STATUS_FAILED;
+						snprintf(cmd->error_message, sizeof(cmd->error_message), 
+								"Failed to replicate KV DELETE operation through Raft (result=%d)", result);
+						elog(WARNING, "pgraft: %s", cmd->error_message);
+					}
+					else
+					{
+						cmd->status = COMMAND_STATUS_COMPLETED;
+						elog(LOG, "pgraft: KV DELETE operation successfully replicated");
+					}
+				}
+				else
+				{
+					cmd->status = COMMAND_STATUS_FAILED;
+					snprintf(cmd->error_message, sizeof(cmd->error_message), 
+							"Go layer not loaded, cannot replicate KV operation");
+					elog(WARNING, "pgraft: %s", cmd->error_message);
+				}
+				pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
+			}
+			break;
+			
+		case COMMAND_SHUTDOWN:
+			elog(LOG, "pgraft: shutdown command received");
+			state->status = WORKER_STATUS_STOPPED;
+			cmd->status = COMMAND_STATUS_COMPLETED;
+			pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
+			break;
+			
+		default:
+			elog(WARNING, "pgraft: unknown command type %d", cmd->type);
+			cmd->status = COMMAND_STATUS_FAILED;
+			snprintf(cmd->error_message, sizeof(cmd->error_message), 
+					"Unknown command type %d", cmd->type);
+			pgraft_update_command_status(cmd->timestamp, cmd->status, cmd->error_message);
+			break;
+	}
+}
+
+/*
+ * Apply committed entries from the apply queue, in order.
+ *
+ * A replicated state machine must apply every committed entry, and in log
+ * order.  The worker used to log an entry that failed to apply and go on to
+ * the next one, so a failure local to this node (out of memory, a full disk
+ * while saving the key/value store) left it permanently different from the
+ * others while it kept applying later entries.
+ *
+ * Now the entry being applied is held here until it is done with.  An entry
+ * the apply code rejects (PGRAFT_APPLY_REJECTED: malformed, unknown operation,
+ * a key/value limit) is refused identically on every node and counts as done.
+ * Any other failure, including an ERROR, keeps the entry, and it is retried
+ * after a delay that grows to PGRAFT_APPLY_RETRY_MAX_MS; nothing later is
+ * applied meanwhile.  The worker keeps serving its latch in between, so a
+ * shutdown request is honoured while it waits.
+ */
+#define PGRAFT_APPLY_RETRY_MIN_MS	500
+#define PGRAFT_APPLY_RETRY_MAX_MS	30000
+
+/*
+ * Carry out one slot of the apply ring.  Returns a PGRAFT_APPLY_* code.
+ *
+ * Snapshots travel through the ring with the entries so that they are
+ * ordered with them: a restore is carried out after every entry raft
+ * committed before the snapshot reached this node and before any entry
+ * after it, and a snapshot is taken with exactly the entries up to its
+ * index applied.
+ */
+static int
+pgraft_worker_apply_slot(pgraft_apply_entry_t *slot)
+{
+	int			rc;
+
+	switch (slot->kind)
+	{
+		case PGRAFT_APPLY_KIND_SNAPSHOT_RESTORE:
+
+			/*
+			 * An image that is not valid is not skipped: carrying on without
+			 * the state it holds would leave this node diverged for good.  It
+			 * is retried, with a WARNING each time, so the problem is visible.
+			 */
+			rc = pgraft_kv_restore_snapshot((int64_t) slot->raft_index,
+											slot->snapshot, slot->data_len);
+			if (rc != PGRAFT_KV_OK)
+				return PGRAFT_APPLY_RETRY;
+			free(slot->snapshot);
+			slot->snapshot = NULL;
+			pgraft_record_applied_index(slot->raft_index);
+			return PGRAFT_APPLY_OK;
+
+		case PGRAFT_APPLY_KIND_SNAPSHOT_TAKE:
+			{
+				char	   *image;
+				size_t		len;
+
+				/*
+				 * Failing to take a snapshot only delays log compaction, so
+				 * it is not retried here; the Go layer asks again later.
+				 */
+				image = pgraft_kv_serialize_snapshot((int64_t) slot->raft_index, &len);
+				if (image != NULL)
+					pgraft_snapshot_offer(slot->raft_index, image, len);
+				return PGRAFT_APPLY_OK;
+			}
+
+		default:
+
+			/*
+			 * An entry the store has already applied must not be applied
+			 * again; that happens only to entries a restored snapshot already
+			 * covers.  Applying entries in order means everything at or below
+			 * the store's applied index is done with.
+			 */
+			if ((int64_t) slot->raft_index <= pgraft_kv_get_last_applied_index())
+			{
+				elog(DEBUG1, "pgraft: skipping raft entry " UINT64_FORMAT
+					 ", already reflected in the key/value store",
+					 slot->raft_index);
+				return PGRAFT_APPLY_OK;
+			}
+			return pgraft_apply_entry_to_postgres(slot->raft_index,
+												  slot->data,
+												  slot->data_len);
+	}
+}
+
+static void
+pgraft_worker_apply_committed(void)
+{
+	static pgraft_apply_entry_t pending;
+	static bool have_pending = false;
+	static TimestampTz retry_at = 0;
+	static int	retry_delay_ms = 0;
+	static int	attempts = 0;
+	static MemoryContext apply_ctx = NULL;
+	MemoryContext loop_ctx = CurrentMemoryContext;
+	pgraft_worker_state_t *state = pgraft_worker_get_state();
+
+	/* Per-attempt memory, reset after every attempt, failed or not. */
+	if (apply_ctx == NULL)
+		apply_ctx = AllocSetContextCreate(TopMemoryContext,
+										  "pgraft apply",
+										  ALLOCSET_DEFAULT_SIZES);
+
+	for (;;)
+	{
+		volatile int rc = PGRAFT_APPLY_RETRY;
+
+		if (!have_pending)
+		{
+			if (!pgraft_dequeue_apply_entry(&pending))
+				return;
+			have_pending = true;
+			attempts = 0;
+			retry_delay_ms = 0;
+			retry_at = 0;
+		}
+
+		if (retry_at != 0 && GetCurrentTimestamp() < retry_at)
+			return;				/* not yet time to try again */
+
+		attempts++;
+		MemoryContextSwitchTo(apply_ctx);
+		PG_TRY();
+		{
+			rc = pgraft_worker_apply_slot(&pending);
+		}
+		PG_CATCH();
+		{
+			MemoryContextSwitchTo(loop_ctx);
+			EmitErrorReport();
+			FlushErrorState();
+			LWLockReleaseAll();
+			rc = PGRAFT_APPLY_RETRY;
+		}
+		PG_END_TRY();
+		MemoryContextSwitchTo(loop_ctx);
+		MemoryContextReset(apply_ctx);
+
+		if (rc != PGRAFT_APPLY_RETRY)
+		{
+			if (rc == PGRAFT_APPLY_REJECTED)
+				pg_atomic_fetch_add_u64(&state->apply_rejected_total, 1);
+			pg_atomic_write_u64(&state->apply_retry_index, 0);
+			pg_atomic_write_u64(&state->apply_retry_attempts, 0);
+			if (attempts > 1)
+				elog(LOG, "pgraft: raft entry " UINT64_FORMAT " %s after %d attempts",
+					 pending.raft_index,
+					 rc == PGRAFT_APPLY_REJECTED ? "rejected" : "applied",
+					 attempts);
+			have_pending = false;
+			continue;
+		}
+
+		retry_delay_ms = (retry_delay_ms == 0) ? PGRAFT_APPLY_RETRY_MIN_MS :
+			Min(retry_delay_ms * 2, PGRAFT_APPLY_RETRY_MAX_MS);
+		retry_at = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), retry_delay_ms);
+		pg_atomic_write_u64(&state->apply_retry_index, pending.raft_index);
+		pg_atomic_write_u64(&state->apply_retry_attempts, (uint64) attempts);
+		ereport(WARNING,
+				(errmsg("pgraft: could not apply raft entry " UINT64_FORMAT ", retrying in %d ms",
+						pending.raft_index, retry_delay_ms),
+				 errdetail("No later entry is applied until this one is (attempt %d).",
+						   attempts)));
 		return;
+	}
+}
+
+/*
+ * Report the entries the Go producer had to discard and move them into the
+ * running totals shown by pgraft.get_apply_queue_stats().
+ *
+ * pgraft_apply_queue_report_drops() reset the producer's counters after
+ * logging them, so the counts were lost to anything but the server log.
+ * Each counter is decremented by what was read (the producer only ever
+ * increments it, so nothing it adds meanwhile is lost) and only then added
+ * to the total, so a concurrent reader never sees the sum go down.
+ */
+static void
+pgraft_worker_report_drops(pgraft_worker_state_t *state)
+{
+	uint64		full;
+	uint64		size;
+
+	full = pg_atomic_read_u64(&state->apply_dropped_full);
+	if (full > 0)
+	{
+		pg_atomic_fetch_sub_u64(&state->apply_dropped_full, (int64) full);
+		pg_atomic_fetch_add_u64(&state->apply_dropped_full_total, (int64) full);
+		elog(WARNING, "pgraft: apply queue full, dropped " UINT64_FORMAT
+			 " committed entries (queue capacity %d)", full, MAX_APPLY_ENTRIES);
 	}
 
-	/* For dynamic loading, try to register a worker if none is running */
-	elog(LOG, "pgraft: extension loaded dynamically - attempting to register background worker");
-	
-	worker.bgw_notify_pid = MyProcPid;
-	
-	if (!RegisterDynamicBackgroundWorker(&worker, &handle))
+	size = pg_atomic_read_u64(&state->apply_dropped_size);
+	if (size > 0)
 	{
-		elog(WARNING, "pgraft: could not register background worker dynamically - it may already be running");
-		return;
+		pg_atomic_fetch_sub_u64(&state->apply_dropped_size, (int64) size);
+		pg_atomic_fetch_add_u64(&state->apply_dropped_size_total, (int64) size);
+		elog(WARNING, "pgraft: dropped " UINT64_FORMAT
+			 " committed entries whose payload exceeded %zu bytes",
+			 size, sizeof(state->apply_queue[0].data) - 1);
 	}
-	
-	status = WaitForBackgroundWorkerStartup(handle, &pid);
-	if (status != BGWH_STARTED)
-	{
-		elog(WARNING, "pgraft: background worker failed to start dynamically - it may already be running");
-		return;
-	}
-	
-	elog(LOG, "pgraft: background worker started dynamically (pid %d)", (int) pid);
+}
+
+/*
+ * Wait events.  PostgreSQL 17 lets an extension register named events,
+ * which pg_stat_activity then shows instead of the generic "Extension".
+ * The id is looked up once per process.
+ */
+uint32
+pgraft_wait_event_worker_main(void)
+{
+#if PG_VERSION_NUM >= 170000
+	static uint32 wait_event = 0;
+
+	if (wait_event == 0)
+		wait_event = WaitEventExtensionNew("PgraftWorkerMain");
+	return wait_event;
+#else
+	return PG_WAIT_EXTENSION;
+#endif
+}
+
+uint32
+pgraft_wait_event_kv_apply(void)
+{
+#if PG_VERSION_NUM >= 170000
+	static uint32 wait_event = 0;
+
+	if (wait_event == 0)
+		wait_event = WaitEventExtensionNew("PgraftKvApply");
+	return wait_event;
+#else
+	return PG_WAIT_EXTENSION;
+#endif
+}
+
+uint32
+pgraft_wait_event_membership_change(void)
+{
+#if PG_VERSION_NUM >= 170000
+	static uint32 wait_event = 0;
+
+	if (wait_event == 0)
+		wait_event = WaitEventExtensionNew("PgraftMembershipChange");
+	return wait_event;
+#else
+	return PG_WAIT_EXTENSION;
+#endif
 }
 
 /*
@@ -213,34 +745,45 @@ pgraft_main(Datum main_arg)
 {
 	pgraft_worker_state_t *state;
 	pgraft_command_t cmd;
-	int sleep_count;
-	int tick_result;
-	
+	int			sleep_count;
+	int			tick_result;
+	int			last_tick_result;
+
 	sleep_count = 0;
+	last_tick_result = 0;
 	
 	elog(LOG, "pgraft: background worker main function started");
-	
-	/* Wait for PostgreSQL to be fully ready before initializing Raft */
-	/* On standbys, wait for them to reach consistent hot standby state */
-	elog(LOG, "pgraft: waiting for PostgreSQL to be ready (primary or stable standby)...");
-	
-	/* Give PostgreSQL time to fully initialize */
-	pg_usleep(3000000L); /* 3 seconds initial wait */
-	
-	/* Additional wait for standby to be stable (if in recovery) */
-	if (RecoveryInProgress())
-	{
-		elog(LOG, "pgraft: node is in recovery (standby mode), waiting for stable hot standby state...");
-		/* Wait for standby to be ready for read queries */
-		pg_usleep(5000000L); /* 5 seconds */
-		elog(LOG, "pgraft: standby is now in stable hot standby mode");
-	}
-	else
-	{
-		elog(LOG, "pgraft: node is primary (not in recovery)");
-	}
-	
-	elog(LOG, "pgraft: PostgreSQL is ready, proceeding with Raft initialization");
+
+	/*
+	 * Accept signals before doing anything slow.  Everything below - the
+	 * startup delays, loading the Go library, initializing Raft - used to run
+	 * with signals still blocked, so a shutdown request during those several
+	 * seconds was ignored and the postmaster had to wait us out.
+	 */
+	pqsignal(SIGTERM, die);
+	pqsignal(SIGHUP, SignalHandlerForConfigReload);
+	BackgroundWorkerUnblockSignals();
+
+	/*
+	 * Publish the apply queue before the Go library can start producing into
+	 * it.  The Go raft goroutine reaches pgraft_enqueue_apply_entry() directly
+	 * and cannot safely resolve shared memory itself, so the pointer has to be
+	 * in place first.
+	 */
+	state = pgraft_worker_get_state();
+
+	/* Withdraw what this worker published if it exits for any reason. */
+	on_shmem_exit(pgraft_worker_on_exit, (Datum) 0);
+	pgraft_apply_queue_attach(state);
+
+	/*
+	 * No delay is needed before starting raft: the worker is registered with
+	 * BgWorkerStart_ConsistentState, so the postmaster starts it only once
+	 * the server has reached a consistent state, on a primary and on a hot
+	 * standby alike.  Fixed sleeps here only held up startup and shutdown.
+	 */
+	elog(LOG, "pgraft: starting raft on a %s",
+		 RecoveryInProgress() ? "standby" : "primary");
 	
 	/* Load Go library in the background worker process */
 	if (!pgraft_go_is_loaded())
@@ -293,21 +836,13 @@ pgraft_main(Datum main_arg)
 	}
 	elog(LOG, "pgraft: background worker peer connections initiated");
 	
-	BackgroundWorkerUnblockSignals();
-	elog(LOG, "pgraft: background worker signal handling set up");
-	
-	state = pgraft_worker_get_state();
-	if (state == NULL)
-	{
-		elog(ERROR, "pgraft: failed to get worker state in background worker");
-		return;
-	}
-	elog(LOG, "pgraft: worker state obtained successfully");
-
-	/* Populate worker state with node information from GUC settings */
+	/*
+	 * Populate worker state with node information from GUC settings.  The
+	 * address is filled in for real by pgraft_update_shared_memory_from_go();
+	 * pgraft.name is this member's name, not its address, so do not put it
+	 * here.
+	 */
 	state->node_id = 0; /* Will be set by pgraft_update_shared_memory_from_go */
-	strncpy(state->address, name ? name : "unknown", sizeof(state->address) - 1);
-	state->address[sizeof(state->address) - 1] = '\0';
 	state->port = 0; /* Will be populated from configuration */
 	state->status = WORKER_STATUS_RUNNING;
 	elog(LOG, "pgraft: worker status set to RUNNING");
@@ -315,19 +850,20 @@ pgraft_main(Datum main_arg)
 
 	while (state->status != WORKER_STATUS_STOPPED)
 	{
-		if (sleep_count % 5 == 0)
+		CHECK_FOR_INTERRUPTS();
+
+		if (ConfigReloadPending)
 		{
-			elog(LOG, "pgraft: worker loop - command_count=%d, head=%d, tail=%d", 
-				 state->command_count, state->command_head, state->command_tail);
+			ConfigReloadPending = false;
+			ProcessConfigFile(PGC_SIGHUP);
 		}
-		
+
 		if (pgraft_go_is_loaded())
 		{
 			tick_result = pgraft_go_tick();
-			if (sleep_count % 20 == 0)
-			{
-				elog(LOG, "pgraft: calling tick... result=%d", tick_result);
-			}
+			if (tick_result != 0 && tick_result != last_tick_result)
+				elog(LOG, "pgraft: raft tick returning %d", tick_result);
+			last_tick_result = tick_result;
 		}
 		
 		/* Update shared memory with current Go library state every 5 iterations */
@@ -344,309 +880,173 @@ pgraft_main(Datum main_arg)
 		
 		if (pgraft_dequeue_command(&cmd))
 		{
+			MemoryContext cmd_ctx = CurrentMemoryContext;
+
 			elog(LOG, "pgraft: worker processing command %d for node %d", cmd.type, cmd.node_id);
-			
+
 			pgraft_add_command_to_status(&cmd);
 			cmd.status = COMMAND_STATUS_PROCESSING;
-			
-			switch (cmd.type)
+
+			/*
+			 * An ERROR raised while handling one command must not take the
+			 * worker down: that stopped raft on this node until the postmaster
+			 * restarted the worker, and a command that errors every time (a
+			 * full log, for instance) then crashed it again on every attempt.
+			 * Report the error, mark the command FAILED and carry on.
+			 */
+			PG_TRY();
 			{
-				case COMMAND_INIT:
-					if (pgraft_init_system(cmd.node_id, cmd.address, cmd.port) != 0)
-					{
-						cmd.status = COMMAND_STATUS_FAILED;
-						strncpy(cmd.error_message, "Failed to initialize pgraft system", 
-								sizeof(cmd.error_message) - 1);
-					}
-					else
-					{
-						state->node_id = cmd.node_id;
-						strncpy(state->address, cmd.address, sizeof(state->address) - 1);
-						state->address[sizeof(state->address) - 1] = '\0';
-						state->port = cmd.port;
-						state->status = WORKER_STATUS_RUNNING;
-						cmd.status = COMMAND_STATUS_COMPLETED;
-					}
-					pgraft_update_command_status(cmd.timestamp, cmd.status, cmd.error_message);
-					break;
-					
-				case COMMAND_ADD_NODE:
-					if (pgraft_add_node_system(cmd.node_id, cmd.address, cmd.port) != 0)
-					{
-						cmd.status = COMMAND_STATUS_FAILED;
-						snprintf(cmd.error_message, sizeof(cmd.error_message), 
-								"Failed to add node %d to pgraft system", cmd.node_id);
-					}
-					else
-					{
-						cmd.status = COMMAND_STATUS_COMPLETED;
-						pg_usleep(2000000);
-					}
-					pgraft_update_command_status(cmd.timestamp, cmd.status, cmd.error_message);
-					break;
-					
-				case COMMAND_REMOVE_NODE:
-					if (pgraft_remove_node_system(cmd.node_id) != 0)
-					{
-						cmd.status = COMMAND_STATUS_FAILED;
-						snprintf(cmd.error_message, sizeof(cmd.error_message), 
-								"Failed to remove node %d from pgraft system", cmd.node_id);
-					}
-					else
-					{
-						cmd.status = COMMAND_STATUS_COMPLETED;
-					}
-					pgraft_update_command_status(cmd.timestamp, cmd.status, cmd.error_message);
-					break;
-					
-				case COMMAND_LOG_APPEND:
-					if (pgraft_log_append_system(cmd.log_data, cmd.log_index) != 0)
-					{
-						cmd.status = COMMAND_STATUS_FAILED;
-						snprintf(cmd.error_message, sizeof(cmd.error_message), 
-								"Failed to append log entry at index %d", cmd.log_index);
-					}
-					else
-					{
-						cmd.status = COMMAND_STATUS_COMPLETED;
-					}
-					pgraft_update_command_status(cmd.timestamp, cmd.status, cmd.error_message);
-					break;
-					
-				case COMMAND_LOG_COMMIT:
-					if (pgraft_log_commit_system(cmd.log_index) != 0)
-					{
-						cmd.status = COMMAND_STATUS_FAILED;
-						snprintf(cmd.error_message, sizeof(cmd.error_message), 
-								"Failed to commit log entry at index %d", cmd.log_index);
-					}
-					else
-					{
-						cmd.status = COMMAND_STATUS_COMPLETED;
-					}
-					pgraft_update_command_status(cmd.timestamp, cmd.status, cmd.error_message);
-					break;
-					
-				case COMMAND_LOG_APPLY:
-					if (pgraft_log_apply_system(cmd.log_index) != 0)
-					{
-						cmd.status = COMMAND_STATUS_FAILED;
-						snprintf(cmd.error_message, sizeof(cmd.error_message), 
-								"Failed to apply log entry at index %d", cmd.log_index);
-					}
-					else
-					{
-						cmd.status = COMMAND_STATUS_COMPLETED;
-					}
-					pgraft_update_command_status(cmd.timestamp, cmd.status, cmd.error_message);
-					break;
-					
-				case COMMAND_KV_PUT:
-					{
-						char json_data[2048];
-						int result;
-						
-						elog(LOG, "pgraft: processing COMMAND_KV_PUT for key=%s", cmd.kv_key);
-						
-						if (pgraft_go_is_loaded())
-						{
-							/* Create JSON data for Raft replication using json-c */
-							if (pgraft_json_create_kv_operation(PGRAFT_KV_PUT, cmd.kv_key, cmd.kv_value, cmd.kv_client_id, json_data, sizeof(json_data)) != 0) {
-								elog(ERROR, "pgraft: failed to create JSON for KV PUT operation");
-								continue;
-							}
-							
-							elog(LOG, "pgraft: calling pgraft_go_append_log with data=%s", json_data);
-							
-							/* Replicate through Raft */
-							result = pgraft_go_append_log(json_data, strlen(json_data));
-							
-							elog(LOG, "pgraft: pgraft_go_append_log returned result=%d", result);
-							
-							if (result < 0)
-							{
-								cmd.status = COMMAND_STATUS_FAILED;
-								snprintf(cmd.error_message, sizeof(cmd.error_message), 
-										"Failed to replicate KV PUT operation through Raft (result=%d)", result);
-								elog(WARNING, "pgraft: %s", cmd.error_message);
-							}
-							else
-							{
-								cmd.status = COMMAND_STATUS_COMPLETED;
-								elog(LOG, "pgraft: KV PUT operation successfully replicated");
-							}
-						}
-						else
-						{
-							cmd.status = COMMAND_STATUS_FAILED;
-							snprintf(cmd.error_message, sizeof(cmd.error_message), 
-									"Go layer not loaded, cannot replicate KV operation");
-							elog(WARNING, "pgraft: %s", cmd.error_message);
-						}
-						pgraft_update_command_status(cmd.timestamp, cmd.status, cmd.error_message);
-					}
-					break;
-					
-				case COMMAND_KV_DELETE:
-					{
-						char json_data[2048];
-						int result;
-						
-						elog(LOG, "pgraft: processing COMMAND_KV_DELETE for key=%s", cmd.kv_key);
-						
-						if (pgraft_go_is_loaded())
-						{
-							/* Create JSON data for Raft replication using json-c */
-							if (pgraft_json_create_kv_operation(PGRAFT_KV_DELETE, cmd.kv_key, NULL, cmd.kv_client_id, json_data, sizeof(json_data)) != 0) {
-								elog(ERROR, "pgraft: failed to create JSON for KV DELETE operation");
-								continue;
-							}
-							
-							elog(LOG, "pgraft: calling pgraft_go_append_log with data=%s", json_data);
-							
-							/* Replicate through Raft */
-							result = pgraft_go_append_log(json_data, strlen(json_data));
-							
-							elog(LOG, "pgraft: pgraft_go_append_log returned result=%d", result);
-							
-							if (result < 0)
-							{
-								cmd.status = COMMAND_STATUS_FAILED;
-								snprintf(cmd.error_message, sizeof(cmd.error_message), 
-										"Failed to replicate KV DELETE operation through Raft (result=%d)", result);
-								elog(WARNING, "pgraft: %s", cmd.error_message);
-							}
-							else
-							{
-								cmd.status = COMMAND_STATUS_COMPLETED;
-								elog(LOG, "pgraft: KV DELETE operation successfully replicated");
-							}
-						}
-						else
-						{
-							cmd.status = COMMAND_STATUS_FAILED;
-							snprintf(cmd.error_message, sizeof(cmd.error_message), 
-									"Go layer not loaded, cannot replicate KV operation");
-							elog(WARNING, "pgraft: %s", cmd.error_message);
-						}
-						pgraft_update_command_status(cmd.timestamp, cmd.status, cmd.error_message);
-					}
-					break;
-					
-				case COMMAND_SHUTDOWN:
-					elog(LOG, "pgraft: shutdown command received");
-					state->status = WORKER_STATUS_STOPPED;
-					cmd.status = COMMAND_STATUS_COMPLETED;
-					pgraft_update_command_status(cmd.timestamp, cmd.status, cmd.error_message);
-					break;
-					
-				default:
-					elog(WARNING, "pgraft: unknown command type %d", cmd.type);
-					cmd.status = COMMAND_STATUS_FAILED;
-					snprintf(cmd.error_message, sizeof(cmd.error_message), 
-							"Unknown command type %d", cmd.type);
-					pgraft_update_command_status(cmd.timestamp, cmd.status, cmd.error_message);
-					break;
+				pgraft_worker_process_command(&cmd, state);
 			}
+			PG_CATCH();
+			{
+				ErrorData  *edata;
+
+				MemoryContextSwitchTo(cmd_ctx);
+				edata = CopyErrorData();
+				FlushErrorState();
+				LWLockReleaseAll();
+
+				ereport(WARNING,
+						(errmsg("pgraft: command %d failed: %s", cmd.type, edata->message)));
+
+				cmd.status = COMMAND_STATUS_FAILED;
+				strlcpy(cmd.error_message, edata->message, sizeof(cmd.error_message));
+				pgraft_update_command_status(cmd.timestamp, cmd.status, cmd.error_message);
+				FreeErrorData(edata);
+			}
+			PG_END_TRY();
 		}
 
-		pg_usleep(100000);
+		/*
+		 * Apply committed Raft entries that the Go layer has replicated to
+		 * this node.  applyEntry() in the Go library enqueues every committed
+		 * EntryNormal via pgraft_enqueue_for_apply_from_go(); here we drain
+		 * that queue and apply the entries, strictly in order.
+		 *
+		 * NOTE: this worker holds BGWORKER_SHMEM_ACCESS only (no database
+		 * connection), so only shared-memory key/value operations are applied
+		 * here.  SQL/DDL replication would additionally require
+		 * BackgroundWorkerInitializeConnection() and a transaction.
+		 */
+		pgraft_worker_apply_committed();
+
+		/*
+		 * Sleep on the latch rather than pg_usleep() so a shutdown request or
+		 * a newly queued command wakes us immediately instead of after the
+		 * remainder of a fixed delay.
+		 */
+		(void) WaitLatch(MyLatch,
+						 WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+						 PGRAFT_WORKER_NAP_MS,
+						 pgraft_wait_event_worker_main());
+		ResetLatch(MyLatch);
+
 		sleep_count++;
-		
-		if (sleep_count >= 10)
+
+		/*
+		 * Report producer-side apply-queue drops and a liveness line roughly
+		 * once a minute.  This loop runs ten times a second, so the old
+		 * unconditional elog(LOG) calls on every iteration (and every fifth)
+		 * produced hundreds of log lines a minute forever.
+		 */
+		if (sleep_count >= PGRAFT_WORKER_REPORT_TICKS)
 		{
-			elog(LOG, "pgraft: background worker running... (alive check)");
 			sleep_count = 0;
+			pgraft_worker_report_drops(state);
+			elog(DEBUG1, "pgraft: background worker running (applied through " UINT64_FORMAT ")",
+				 pgraft_get_applied_index());
 		}
 	}
 
 	state->status = WORKER_STATUS_STOPPED;
 	elog(LOG, "pgraft: background worker stopped");
+
+	/*
+	 * Exit cleanly (status 0) in response to an explicit shutdown command.
+	 * A background worker that exits with status 0 is de-registered and NOT
+	 * restarted by the postmaster, so the shutdown is durable.  (bgw_restart_time
+	 * remains a finite interval so that an actual *crash* is still recovered.)
+	 */
+	proc_exit(0);
 }
 
 /*
- * Get worker state from shared memory
+ * Allocate and initialize the background worker state in shared memory.
+ *
+ * Called from pgraft_shmem_startup_hook() with AddinShmemInitLock held.  This
+ * used to be a no-op stub, which meant the (multi-megabyte) worker state -
+ * including the command and apply queues - was never created at startup and
+ * instead got built lazily by whichever process happened to touch it first,
+ * with no lock and no ordering guarantees.
+ */
+void
+pgraft_worker_init_shared_memory(void)
+{
+	bool		found;
+
+	Assert(LWLockHeldByMe(AddinShmemInitLock));
+
+	g_worker_state = (pgraft_worker_state_t *) ShmemInitStruct("pgraft_worker_state",
+															   sizeof(pgraft_worker_state_t),
+															   &found);
+	if (!found)
+	{
+		memset(g_worker_state, 0, sizeof(pgraft_worker_state_t));
+
+		g_worker_state->node_id = 0;
+		g_worker_state->port = 0;
+		strlcpy(g_worker_state->address, "127.0.0.1", sizeof(g_worker_state->address));
+		g_worker_state->status = WORKER_STATUS_STOPPED;
+
+		/* Command/status queue spinlock and command id source */
+		SpinLockInit(&g_worker_state->mutex);
+		g_worker_state->next_command_id = 1;
+
+		g_worker_state->command_head = 0;
+		g_worker_state->command_tail = 0;
+		g_worker_state->command_count = 0;
+		g_worker_state->status_head = 0;
+		g_worker_state->status_tail = 0;
+		g_worker_state->status_count = 0;
+
+		/* Lock-free apply ring (see pgraft_core.h) */
+		pg_atomic_init_u64(&g_worker_state->apply_write, 0);
+		pg_atomic_init_u64(&g_worker_state->apply_read, 0);
+		pg_atomic_init_u64(&g_worker_state->apply_dropped_full, 0);
+		pg_atomic_init_u64(&g_worker_state->apply_dropped_size, 0);
+		pg_atomic_init_u64(&g_worker_state->apply_dropped_detached, 0);
+		pg_atomic_init_u64(&g_worker_state->last_applied_index, 0);
+		pg_atomic_init_u64(&g_worker_state->apply_dropped_full_total, 0);
+		pg_atomic_init_u64(&g_worker_state->apply_dropped_size_total, 0);
+		pg_atomic_init_u64(&g_worker_state->apply_rejected_total, 0);
+		pg_atomic_init_u64(&g_worker_state->apply_retry_index, 0);
+		pg_atomic_init_u64(&g_worker_state->apply_retry_attempts, 0);
+
+		elog(LOG, "pgraft: worker state shared memory initialized");
+	}
+	else
+		elog(LOG, "pgraft: worker state shared memory already exists");
+}
+
+/*
+ * Get worker state from shared memory.
+ *
+ * Pure attach: the segment is created once, in the shmem startup hook.  If the
+ * pointer is unset the extension was not loaded via shared_preload_libraries,
+ * in which case there is no shared memory to attach to and nothing we can
+ * usefully allocate here.
  */
 pgraft_worker_state_t *
 pgraft_worker_get_state(void)
 {
-	static pgraft_worker_state_t *worker_state = NULL;
-	bool found;
-	
-	if (worker_state == NULL) {
-		worker_state = (pgraft_worker_state_t *) ShmemInitStruct("pgraft_worker_state",
-																 sizeof(pgraft_worker_state_t),
-																 &found);
-		if (!found) {
-			/* Initialize worker state */
-			worker_state->node_id = 0;
-			worker_state->port = 0;
-			strlcpy(worker_state->address, "127.0.0.1", sizeof(worker_state->address));
-			worker_state->status = WORKER_STATUS_STOPPED;
-			
-			/* Initialize circular buffers */
-			worker_state->command_head = 0;
-			worker_state->command_tail = 0;
-			worker_state->command_count = 0;
-			worker_state->status_head = 0;
-			worker_state->status_tail = 0;
-			worker_state->status_count = 0;
-		}
-	}
-	return worker_state;
-}
+	if (g_worker_state == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("pgraft shared memory is not initialized"),
+				 errhint("pgraft must be listed in shared_preload_libraries.")));
 
-/*
- * Initialize pgraft system
- */
-static int
-pgraft_init_system(int node_id, const char *address, int port)
-{
-	pgraft_go_init_func init_func;
-
-	if (pgraft_core_init(node_id, (char *)address, port) != 0)
-	{
-		elog(WARNING, "pgraft: failed to initialize core system");
-		return -1;
-	}
-	elog(LOG, "pgraft: core system initialized");
-
-	if (pgraft_go_load_library() != 0)
-	{
-		elog(WARNING, "pgraft: failed to load Go library");
-		return -1;
-	}
-	elog(LOG, "pgraft: go library loaded");
-
-	init_func = pgraft_go_get_init_func();
-	if (!init_func)
-	{
-		elog(WARNING, "pgraft: failed to get Go init function");
-		return -1;
-	}
-
-	if (init_func(node_id, (char *)address, port) != 0)
-	{
-		elog(WARNING, "pgraft: failed to initialize Go Raft library");
-		return -1;
-	}
-	elog(LOG, "pgraft: go raft library initialized");
-
-	if (pgraft_go_start() != 0)
-	{
-		elog(WARNING, "pgraft: failed to start Go Raft goroutines");
-		return -1;
-	}
-	elog(LOG, "pgraft: go raft goroutines started successfully");
-
-	if (pgraft_go_start_network_server(port) != 0)
-	{
-		elog(WARNING, "pgraft: failed to start network server");
-		return -1;
-	}
-	elog(LOG, "pgraft: network server started successfully");
-
-	return 0;
+	return g_worker_state;
 }
 
 /*
@@ -654,7 +1054,7 @@ pgraft_init_system(int node_id, const char *address, int port)
  * This allows replicas and other processes to read the state without accessing Go library
  */
 static void
-pgraft_write_state_to_file_with_nodes(int64_t leader_id, int32_t term, int64_t node_id, const char *nodes_json)
+pgraft_write_state_to_file_with_nodes(int64_t leader_id, int64_t term, int64_t node_id, const char *nodes_json)
 {
 	char filepath[MAXPGPATH];
 	char temppath[MAXPGPATH];
@@ -680,7 +1080,7 @@ pgraft_write_state_to_file_with_nodes(int64_t leader_id, int32_t term, int64_t n
 	
 	fprintf(fp, "{\n");
 	fprintf(fp, "  \"leader_id\": %lld,\n", (long long)leader_id);
-	fprintf(fp, "  \"term\": %d,\n", term);
+	fprintf(fp, "  \"term\": %lld,\n", (long long) term);
 	fprintf(fp, "  \"node_id\": %lld,\n", (long long)node_id);
 	fprintf(fp, "  \"nodes\": %s,\n", nodes_json);
 	fprintf(fp, "  \"updated_at\": %ld\n", (long)time(NULL));
@@ -701,7 +1101,7 @@ pgraft_write_state_to_file_with_nodes(int64_t leader_id, int32_t term, int64_t n
  * This allows replicas and other processes to read the state without accessing Go library
  */
 static void
-pgraft_write_state_to_file(int64_t leader_id, int32_t term, int64_t node_id)
+pgraft_write_state_to_file(int64_t leader_id, int64_t term, int64_t node_id)
 {
 	char filepath[MAXPGPATH];
 	char temppath[MAXPGPATH];
@@ -727,7 +1127,7 @@ pgraft_write_state_to_file(int64_t leader_id, int32_t term, int64_t node_id)
 	
 	fprintf(fp, "{\n");
 	fprintf(fp, "  \"leader_id\": %lld,\n", (long long)leader_id);
-	fprintf(fp, "  \"term\": %d,\n", term);
+	fprintf(fp, "  \"term\": %lld,\n", (long long) term);
 	fprintf(fp, "  \"node_id\": %lld,\n", (long long)node_id);
 	fprintf(fp, "  \"updated_at\": %ld\n", (long)time(NULL));
 	fprintf(fp, "}\n");
@@ -743,47 +1143,95 @@ pgraft_write_state_to_file(int64_t leader_id, int32_t term, int64_t node_id)
 }
 
 /*
- * Read cluster state from persistence file
- * Returns 0 on success, -1 on failure
+ * Read the whole cluster_state.json file written by the worker.
+ *
+ * Returns a palloc'd, NUL-terminated copy of its contents, or NULL if the
+ * file cannot be read.  The file has no fixed size (the nodes array grows
+ * with the membership and host name lengths), so it is read in full rather
+ * than line by line into a fixed buffer.
  */
-int
-pgraft_read_state_from_file(int64_t *leader_id, int32_t *term, int64_t *node_id)
+char *
+pgraft_read_state_file(void)
 {
-	char filepath[MAXPGPATH];
-	FILE *fp;
+	char		filepath[MAXPGPATH];
 	const char *data_dir;
-	char line[256];
-	int fields_read = 0;
-	
-	/* Get pgraft data directory from GUC */
+	FILE	   *fp;
+	StringInfoData buf;
+	char		chunk[4096];
+	size_t		n;
+
 	data_dir = GetConfigOption("pgraft.data_dir", false, false);
 	if (!data_dir)
 		data_dir = "pgraft-data";
-	
-	/* Construct file path */
+
 	snprintf(filepath, sizeof(filepath), "%s/cluster_state.json", data_dir);
-	
-	/* Open file */
-	fp = fopen(filepath, "r");
-	if (!fp)
+
+	fp = AllocateFile(filepath, "r");
+	if (fp == NULL)
+		return NULL;			/* not written yet */
+
+	initStringInfo(&buf);
+	while ((n = fread(chunk, 1, sizeof(chunk), fp)) > 0)
+		appendBinaryStringInfo(&buf, chunk, (int) n);
+
+	if (ferror(fp))
 	{
-		return -1;  /* File doesn't exist yet */
+		FreeFile(fp);
+		pfree(buf.data);
+		return NULL;
 	}
-	
-	/* Parse simple JSON */
-	while (fgets(line, sizeof(line), fp) != NULL)
+	FreeFile(fp);
+
+	return buf.data;
+}
+
+/*
+ * Read cluster state from persistence file
+ *
+ * Returns 0 on success, -1 if the file is missing, unparsable or stale.
+ *
+ * The worker rewrites the file every half second while it runs, so a file
+ * whose updated_at is more than a few election timeouts old was left behind
+ * by a worker that is no longer running, and the leader it names cannot be
+ * trusted.  Ignoring it makes callers report "no leader" instead of a leader
+ * that may have been gone for hours.
+ */
+int
+pgraft_read_state_from_file(int64_t *leader_id, int64_t *term, int64_t *node_id)
+{
+	char	   *content;
+	int64_t		file_leader = 0;
+	int64_t		file_term = 0;
+	int64_t		file_node = 0;
+	int64_t		updated_at = 0;
+	int64_t		max_age;
+	int64_t		age;
+	int			rc;
+
+	content = pgraft_read_state_file();
+	if (content == NULL)
+		return -1;
+
+	rc = pgraft_json_parse_state_file(content, &file_leader, &file_term,
+									  &file_node, &updated_at, NULL);
+	pfree(content);
+	if (rc != 0)
+		return -1;
+
+	/* Five election timeouts, but never less than five seconds. */
+	max_age = Max((int64_t) 5, ((int64_t) pgraft_guc_election_timeout * 5 + 999) / 1000);
+	age = (int64_t) time(NULL) - updated_at;
+	if (age > max_age)
 	{
-		if (sscanf(line, "  \"leader_id\": %lld,", (long long*)leader_id) == 1)
-			fields_read++;
-		else if (sscanf(line, "  \"term\": %d,", term) == 1)
-			fields_read++;
-		else if (sscanf(line, "  \"node_id\": %lld,", (long long*)node_id) == 1)
-			fields_read++;
+		elog(DEBUG1, "pgraft: ignoring cluster state file last updated %lld seconds ago",
+			 (long long) age);
+		return -1;
 	}
-	
-	fclose(fp);
-	
-	return (fields_read >= 3) ? 0 : -1;
+
+	*leader_id = file_leader;
+	*term = file_term;
+	*node_id = file_node;
+	return 0;
 }
 
 /*
@@ -798,7 +1246,7 @@ pgraft_update_shared_memory_from_go(void)
 	pgraft_go_get_node_id_func get_node_id_func;
 	pgraft_worker_state_t *worker_state;
 	int64_t current_leader;
-	int32_t current_term;
+	int64_t current_term;
 	int64_t go_node_id;
 	char *nodes_json_for_file;
 
@@ -836,43 +1284,53 @@ pgraft_update_shared_memory_from_go(void)
 		if (get_nodes_func)
 		{
 			char *nodes_json = get_nodes_func();
-			elog(LOG, "pgraft: DEBUG - Got nodes JSON from Go: '%s'", nodes_json ? nodes_json : "NULL");
+			elog(DEBUG2, "pgraft: nodes JSON from Go: %s", nodes_json ? nodes_json : "(null)");
 			if (nodes_json && strcmp(nodes_json, "[]") != 0)
 			{
+				/* NOTE: nodes_json is freed unconditionally below (see the
+				 * matching pgraft_go_free_string after this block). */
 				/* Parse JSON using separate module */
-				int node_count;
-				int32_t node_ids[16];
-				char *addresses[16];
-				char address_buf[16][256];
-				int i;
-				
+				int			node_count;
+				int32_t		node_ids[PGRAFT_MAX_NODES];
+				int32_t		node_ports[PGRAFT_MAX_NODES];
+				char	   *addresses[PGRAFT_MAX_NODES];
+				char		address_buf[PGRAFT_MAX_NODES][256];
+				int			i;
+
 				/* Keep a copy for persistence file */
 				nodes_json_for_file = pstrdup(nodes_json);
-				
+
 				/* Initialize */
-				for (i = 0; i < 16; i++) {
+				for (i = 0; i < PGRAFT_MAX_NODES; i++) {
 					addresses[i] = address_buf[i];
 					address_buf[i][0] = '\0';
+					node_ids[i] = 0;
+					node_ports[i] = 0;
 				}
-				
-				node_count = pgraft_parse_nodes_json(nodes_json, node_ids, addresses, 16);
+
+				node_count = pgraft_parse_nodes_json(nodes_json, node_ids, addresses,
+													 node_ports, PGRAFT_MAX_NODES);
 				
 				if (node_count > 0)
 				{
-					elog(LOG, "pgraft: DEBUG - Parsed %d nodes, calling pgraft_core_update_nodes", node_count);
-					pgraft_core_update_nodes(node_count, node_ids, addresses);
+					elog(DEBUG2, "pgraft: parsed %d nodes from Go layer", node_count);
+					pgraft_core_update_nodes(node_count, node_ids, addresses, node_ports);
 				}
 				else if (node_count == -1)
 				{
-					elog(LOG, "pgraft: DEBUG - Failed to parse JSON");
+					elog(DEBUG1, "pgraft: could not parse node list from Go layer");
 				}
 				else
 				{
-					elog(LOG, "pgraft: DEBUG - No valid nodes parsed from JSON");
+					elog(DEBUG2, "pgraft: Go layer reported no valid nodes");
 				}
-				
-				pgraft_go_free_string(nodes_json);
 			}
+
+			/* Free the Go-allocated string in ALL cases (including the common
+			 * "[]" steady-state path), otherwise the worker leaks one string
+			 * every iteration. */
+			if (nodes_json)
+				pgraft_go_free_string(nodes_json);
 		}
 	}
 	
@@ -908,8 +1366,8 @@ pgraft_update_shared_memory_from_go(void)
 	
 	SpinLockRelease(&shm_cluster->mutex);
 	
-	elog(DEBUG1, "pgraft: Updated shared memory from Go library - leader=%lld, term=%d, state=%s", 
-		 (long long)current_leader, current_term, shm_cluster->state);
+	elog(DEBUG1, "pgraft: Updated shared memory from Go library - leader=%lld, term=%lld, state=%s",
+		 (long long)current_leader, (long long) current_term, shm_cluster->state);
 	
 	/* Write state to persistence file for processes that can't access shared memory */
 	if (nodes_json_for_file)
@@ -924,80 +1382,63 @@ pgraft_update_shared_memory_from_go(void)
 }
 
 /*
- * Add node to pgraft system
+ * Add a node to the cluster through a raft configuration change.  The Go
+ * library proposes the change and waits until it has been applied, and adding
+ * a node that is already a member succeeds, so a caller may simply retry.
+ * The local membership table is updated only once the change is in effect.
  */
 static int
 pgraft_add_node_system(int node_id, const char *address, int port)
 {
 	pgraft_go_add_peer_func add_peer_func;
-	int retry_count;
 
-	if (pgraft_core_add_node(node_id, (char *)address, port) != 0)
+	if (!pgraft_go_is_loaded() ||
+		(add_peer_func = pgraft_go_get_add_peer_func()) == NULL)
 	{
-		elog(WARNING, "pgraft: failed to add node %d to core system", node_id);
+		elog(WARNING, "pgraft: cannot add node %d: raft is not running", node_id);
 		return -1;
 	}
-	elog(LOG, "pgraft: node %d added to core system", node_id);
 
-	if (pgraft_go_is_loaded())
+	if (add_peer_func(node_id, (char *) address, port) != 0)
 	{
-		add_peer_func = pgraft_go_get_add_peer_func();
-		if (add_peer_func)
-		{
-			for (retry_count = 0; retry_count < 3; retry_count++)
-			{
-				if (add_peer_func(node_id, (char *)address, port) == 0)
-				{
-					elog(LOG, "pgraft: node %d added to go raft library", node_id);
-					break;
-				}
-				if (retry_count < 2)
-				{
-					elog(WARNING, "pgraft: failed to add node %d to Go Raft library (attempt %d), retrying...", 
-						 node_id, retry_count + 1);
-					pg_usleep(1000000);
-				}
-				else
-				{
-					elog(WARNING, "pgraft: failed to add node %d to Go Raft library after 3 attempts", node_id);
-					return -1;
-				}
-			}
-		}
+		elog(WARNING, "pgraft: failed to add node %d at %s:%d", node_id, address, port);
+		return -1;
 	}
 
-	elog(INFO, "pgraft: node %d successfully added to cluster", node_id);
+	if (pgraft_core_add_node(node_id, (char *) address, port) != 0)
+		elog(WARNING, "pgraft: node %d was added but could not be recorded locally", node_id);
+
+	elog(LOG, "pgraft: node %d added to the cluster", node_id);
 	return 0;
 }
 
 /*
- * Remove node from pgraft system
+ * Remove a node from the cluster through a raft configuration change.  As
+ * with adding, the Go library waits for the change to be applied and treats
+ * removing a node that is not a member as success.
  */
 static int
 pgraft_remove_node_system(int node_id)
 {
-	/* Variable declarations at the top - PostgreSQL C standard */
 	pgraft_go_remove_peer_func remove_peer_func;
 
-	/* Remove from Go Raft library if loaded */
-	if (pgraft_go_is_loaded()) {
-		remove_peer_func = pgraft_go_get_remove_peer_func();
-		if (remove_peer_func) {
-			if (remove_peer_func(node_id) != 0) {
-				elog(WARNING, "pgraft: failed to remove node %d from Go Raft library", node_id);
-				return -1;
-			}
-			elog(LOG, "pgraft: node %d removed from go raft library", node_id);
-		}
-	}
-
-	/* Remove from core system */
-	if (pgraft_core_remove_node(node_id) != 0) {
-		elog(WARNING, "pgraft: failed to remove node %d from core system", node_id);
+	if (!pgraft_go_is_loaded() ||
+		(remove_peer_func = pgraft_go_get_remove_peer_func()) == NULL)
+	{
+		elog(WARNING, "pgraft: cannot remove node %d: raft is not running", node_id);
 		return -1;
 	}
 
-	elog(INFO, "pgraft: node %d successfully removed from cluster", node_id);
+	if (remove_peer_func(node_id) != 0)
+	{
+		elog(WARNING, "pgraft: failed to remove node %d", node_id);
+		return -1;
+	}
+
+	if (pgraft_core_remove_node(node_id) != 0)
+		elog(DEBUG1, "pgraft: node %d was not in the local membership table", node_id);
+
+	elog(LOG, "pgraft: node %d removed from the cluster", node_id);
 	return 0;
 }
 
@@ -1050,16 +1491,26 @@ PG_FUNCTION_INFO_V1(pgraft_kv_put_local_func);
 Datum
 pgraft_kv_put_local_func(PG_FUNCTION_ARGS)
 {
-	text	   *key_text = PG_GETARG_TEXT_PP(0);
-	text	   *value_text = PG_GETARG_TEXT_PP(1);
+	text	   *key_text;
+	text	   *value_text;
 	char	   *key;
 	char	   *value;
 	int			result;
 	
+	/* Declared STRICT; guard anyway in case of an older declaration. */
+	if (PG_ARGISNULL(0) || PG_ARGISNULL(1))
+		PG_RETURN_NULL();
+	
+	/* A local write would make this node diverge from the cluster. */
+	pgraft_kv_check_local_write_allowed("pgraft.kv_put_local()");
+	
+	key_text = PG_GETARG_TEXT_PP(0);
+	value_text = PG_GETARG_TEXT_PP(1);
 	key = text_to_cstring(key_text);
 	value = text_to_cstring(value_text);
 	
-	result = pgraft_kv_put_local(key, value);
+	/* Local, unreplicated write: no Raft index to record. */
+	result = pgraft_kv_put_local(key, value, 0);
 	
 	PG_RETURN_BOOL(result == 0);
 }
@@ -1071,13 +1522,22 @@ PG_FUNCTION_INFO_V1(pgraft_kv_delete_local_func);
 Datum
 pgraft_kv_delete_local_func(PG_FUNCTION_ARGS)
 {
-	text	   *key_text = PG_GETARG_TEXT_PP(0);
+	text	   *key_text;
 	char	   *key;
 	int			result;
 	
+	/* Declared STRICT; guard anyway in case of an older declaration. */
+	if (PG_ARGISNULL(0))
+		PG_RETURN_NULL();
+	
+	/* A local write would make this node diverge from the cluster. */
+	pgraft_kv_check_local_write_allowed("pgraft.kv_delete_local()");
+	
+	key_text = PG_GETARG_TEXT_PP(0);
 	key = text_to_cstring(key_text);
 	
-	result = pgraft_kv_delete_local(key);
+	/* Local, unreplicated write: no Raft index to record. */
+	result = pgraft_kv_delete_local(key, 0);
 	
 	PG_RETURN_BOOL(result == 0);
 }

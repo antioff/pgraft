@@ -13,7 +13,8 @@
 typedef struct PgRaftLogEntry PgRaftLogEntry;
 
 /* Parse nodes JSON from Go layer */
-int pgraft_parse_nodes_json(const char *nodes_json, int32_t *node_ids, char **addresses, int max_nodes);
+int pgraft_parse_nodes_json(const char *nodes_json, int32_t *node_ids, char **addresses,
+							int32_t *ports, int max_nodes);
 
 /* Parse KV JSON entry from Raft log */
 PgRaftLogEntry *pgraft_parse_kv_json_entry(const char *data, size_t len);
@@ -24,13 +25,27 @@ int pgraft_json_create_kv_operation(pgraft_kv_op_type_t op_type, const char *key
 /* Parse KV operation from JSON using json-c library */
 int pgraft_json_parse_kv_operation(const char *json_data, size_t len, int *op_type, char **key, char **value);
 
+/* Return a palloc'd copy of a string member of a JSON object, or NULL */
+char *pgraft_json_get_string_field(const char *json_data, const char *field);
+
 /* Create KV stats JSON using json-c library */
-int pgraft_json_create_kv_stats(pgraft_kv_store_t *stats, char *json_buffer, size_t buffer_size);
+int pgraft_json_create_kv_stats(pgraft_kv_counters_t *stats, char *json_buffer, size_t buffer_size);
 
 /* Create key list JSON array using json-c library */
-int pgraft_json_create_key_list(pgraft_kv_store_t *store, char *json_buffer, size_t buffer_size);
+char *pgraft_json_create_key_list(pgraft_kv_store_t *store);
+
+/* Parse the worker's cluster_state.json file */
+int pgraft_json_parse_state_file(const char *content, int64_t *leader_id,
+								 int64_t *term, int64_t *node_id,
+								 int64_t *updated_at, char **nodes_json);
 
 /* Parse log entry from JSON using json-c library */
 PgRaftLogEntry *pgraft_json_parse_log_entry(const char *json_data, size_t len);
+
+/*
+ * SQL literal quoting, implemented in pgraft_util.c (see the note there for
+ * why it is not called directly from this module).
+ */
+extern char *pgraft_quote_literal(const char *rawstr);
 
 #endif /* PGRAFT_JSON_H */

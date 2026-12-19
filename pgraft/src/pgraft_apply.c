@@ -33,6 +33,9 @@
 
 /* JSON parsing functions are now in pgraft_json.c */
 
+/* Upper bound on a pipe-delimited serialized entry (see pgraft_serialize_log_entry). */
+#define PGRAFT_SERIALIZED_ENTRY_MAX 8192
+
 /*
  * Apply a committed Raft entry to local PostgreSQL
  * Called on BOTH leader and followers after Raft commits
@@ -46,7 +49,17 @@ pgraft_apply_entry_to_postgres(uint64 raft_index, const char *data, size_t len)
 	MemoryContext oldcontext;
 	MemoryContext apply_context;
 
-	elog(LOG, "pgraft: applying raft entry %lu to PostgreSQL (len=%zu)", raft_index, len);
+	elog(DEBUG1, "pgraft: applying raft entry " UINT64_FORMAT " to PostgreSQL (len=%zu)",
+		 raft_index, len);
+
+	/* Defensive: nothing to apply for empty/NULL payloads (e.g. Raft no-op
+	 * entries committed on leader election).  Avoid dereferencing data[0]. */
+	if (data == NULL || len == 0)
+	{
+		elog(DEBUG1, "pgraft: skipping empty raft entry " UINT64_FORMAT, raft_index);
+		pgraft_record_applied_index(raft_index);
+		return PGRAFT_APPLY_OK;
+	}
 
 	/* Create a memory context for this operation */
 	apply_context = AllocSetContextCreate(CurrentMemoryContext,
@@ -58,9 +71,9 @@ pgraft_apply_entry_to_postgres(uint64 raft_index, const char *data, size_t len)
 	if (data[0] == '{')
 	{
 		ret = pgraft_apply_kv_operation(raft_index, data, len);
-		if (ret == 0)
+		if (ret != PGRAFT_APPLY_RETRY)
 		{
-			/* Record that we applied this entry */
+			/* Applied, or rejected on every node alike: move past it. */
 			pgraft_record_applied_index(raft_index);
 		}
 		
@@ -70,17 +83,49 @@ pgraft_apply_entry_to_postgres(uint64 raft_index, const char *data, size_t len)
 		return ret;
 	}
 
+	/*
+	 * Everything below replicates SQL through SPI, which requires a database
+	 * connection and an open transaction.  The pgraft background worker
+	 * registers with BGWORKER_SHMEM_ACCESS only - it never calls
+	 * BackgroundWorkerInitializeConnection() and never starts a transaction -
+	 * so GetTransactionSnapshot()/SPI_connect() below cannot legally run in
+	 * this process.  Refuse explicitly instead of crashing on the first
+	 * non-JSON entry that shows up.
+	 *
+	 * Note this is also the only reason arbitrary replicated SQL is not being
+	 * executed here; if SQL replication is ever wired up, the entry's origin
+	 * and the role it should run as both need to be established first.
+	 */
+	if (!IsTransactionState())
+	{
+		/*
+		 * Every node's worker lacks a database connection, so this entry is
+		 * refused identically everywhere: reject it and move on, rather than
+		 * retrying an entry that can never apply.
+		 */
+		elog(WARNING, "pgraft: rejecting SQL raft entry " UINT64_FORMAT
+			 ": the pgraft worker has no database connection "
+			 "(only shared-memory key/value entries can be applied)",
+			 raft_index);
+		MemoryContextSwitchTo(oldcontext);
+		MemoryContextDelete(apply_context);
+		if (pgraft_kv_advance_applied_index((int64_t) raft_index) != PGRAFT_KV_OK)
+			return PGRAFT_APPLY_RETRY;
+		pgraft_record_applied_index(raft_index);
+		return PGRAFT_APPLY_REJECTED;
+	}
+
 	/* Parse Raft entry for SQL operations */
 	entry = pgraft_parse_log_entry(data, len);
 	if (entry == NULL)
 	{
-		elog(WARNING, "pgraft: failed to parse raft entry %lu", raft_index);
+		elog(WARNING, "pgraft: failed to parse raft entry " UINT64_FORMAT, raft_index);
 		MemoryContextSwitchTo(oldcontext);
 		MemoryContextDelete(apply_context);
 		return -1;
 	}
 
-	elog(DEBUG1, "pgraft: parsed entry %lu: op=%d, sql='%s'",
+	elog(DEBUG1, "pgraft: parsed entry " UINT64_FORMAT ": op=%d, sql='%s'",
 		 raft_index, entry->op, entry->sql);
 
 	/* Set up snapshot if needed (for consistency) */
@@ -93,7 +138,7 @@ pgraft_apply_entry_to_postgres(uint64 raft_index, const char *data, size_t len)
 	/* Connect to SPI */
 	if (SPI_connect() != SPI_OK_CONNECT)
 	{
-		elog(WARNING, "pgraft: SPI_connect failed for entry %lu", raft_index);
+		elog(WARNING, "pgraft: SPI_connect failed for entry " UINT64_FORMAT, raft_index);
 		if (push_active_snap)
 			PopActiveSnapshot();
 		MemoryContextSwitchTo(oldcontext);
@@ -106,7 +151,7 @@ pgraft_apply_entry_to_postgres(uint64 raft_index, const char *data, size_t len)
 
 	if (ret < 0)
 	{
-		elog(WARNING, "pgraft: SPI_execute failed for entry %lu: %s (ret=%d)",
+		elog(WARNING, "pgraft: SPI_execute failed for entry " UINT64_FORMAT ": %s (ret=%d)",
 			 raft_index, entry->sql, ret);
 		SPI_finish();
 		if (push_active_snap)
@@ -125,7 +170,7 @@ pgraft_apply_entry_to_postgres(uint64 raft_index, const char *data, size_t len)
 	if (push_active_snap)
 		PopActiveSnapshot();
 
-	elog(LOG, "pgraft: successfully applied entry %lu: %s (rows=%lu)",
+	elog(DEBUG1, "pgraft: applied entry " UINT64_FORMAT ": %s (rows=%lu)",
 		 raft_index, entry->sql, (unsigned long) SPI_processed);
 
 	/* Clean up memory context */
@@ -145,8 +190,7 @@ pgraft_parse_log_entry(const char *data, size_t len)
 	PgRaftLogEntry *entry;
 	char	   *copy;
 	char	   *token;
-	char	   *saveptr;
-	int			field = 0;
+	int			field;
 
 	if (data == NULL || len == 0)
 	{
@@ -168,10 +212,37 @@ pgraft_parse_log_entry(const char *data, size_t len)
 	memcpy(copy, data, len);
 	copy[len] = '\0';
 
-	/* Parse fields separated by '|' */
-	token = strtok_r(copy, "|", &saveptr);
-	while (token != NULL && field < 6)
+	/*
+	 * Split on '|' by hand rather than with strtok_r.
+	 *
+	 * strtok_r treats a run of delimiters as one, so an empty database or
+	 * schema field silently shifted every later field left and the SQL ended
+	 * up parsed as the schema.  It also stops at the first delimiter inside
+	 * the SQL text; the last field therefore has to take the entire remainder
+	 * of the buffer, separators included.
+	 */
+	token = copy;
+	for (field = 0; field < 6; field++)
 	{
+		char	   *sep;
+
+		if (field == 5)
+		{
+			/* Final field: everything that is left, '|' characters included. */
+			strlcpy(entry->sql, token, sizeof(entry->sql));
+			break;
+		}
+
+		sep = strchr(token, '|');
+		if (sep == NULL)
+		{
+			pfree(copy);
+			elog(WARNING, "pgraft: incomplete log entry (only %d of 6 fields)", field);
+			pfree(entry);
+			return NULL;
+		}
+		*sep = '\0';
+
 		switch (field)
 		{
 			case 0:				/* index */
@@ -184,27 +255,17 @@ pgraft_parse_log_entry(const char *data, size_t len)
 				entry->op = atoi(token);
 				break;
 			case 3:				/* database */
-				strncpy(entry->database, token, sizeof(entry->database) - 1);
+				strlcpy(entry->database, token, sizeof(entry->database));
 				break;
 			case 4:				/* schema */
-				strncpy(entry->schema, token, sizeof(entry->schema) - 1);
-				break;
-			case 5:				/* sql */
-				strncpy(entry->sql, token, sizeof(entry->sql) - 1);
+				strlcpy(entry->schema, token, sizeof(entry->schema));
 				break;
 		}
-		field++;
-		token = strtok_r(NULL, "|", &saveptr);
+
+		token = sep + 1;
 	}
 
 	pfree(copy);
-
-	if (field < 6)
-	{
-		elog(WARNING, "pgraft: incomplete log entry (only %d fields)", field);
-		pfree(entry);
-		return NULL;
-	}
 
 	return entry;
 }
@@ -233,19 +294,39 @@ pgraft_serialize_log_entry(PgRaftLogEntry *entry, size_t *out_len)
 	}
 
 	/* Allocate buffer for serialized entry */
-	result = (char *) palloc(8192);
+	result = (char *) palloc(PGRAFT_SERIALIZED_ENTRY_MAX);
 
 	/* Format: index|term|op|database|schema|sql */
-	len = snprintf(result, 8192, "%lu|%lu|%d|%s|%s|%s",
-				   (unsigned long) entry->index,
-				   (unsigned long) entry->term,
+	len = snprintf(result, PGRAFT_SERIALIZED_ENTRY_MAX,
+				   UINT64_FORMAT "|" UINT64_FORMAT "|%d|%s|%s|%s",
+				   entry->index,
+				   entry->term,
 				   entry->op,
 				   entry->database,
 				   entry->schema,
 				   entry->sql);
 
+	/*
+	 * snprintf reports what it *would* have written, so clamp before handing
+	 * the length back; otherwise a truncated entry reports a length past the
+	 * end of the buffer.
+	 */
+	if (len < 0)
+	{
+		pfree(result);
+		if (out_len)
+			*out_len = 0;
+		return NULL;
+	}
+	if (len >= PGRAFT_SERIALIZED_ENTRY_MAX)
+	{
+		elog(WARNING, "pgraft: serialized log entry truncated (%d bytes needed, %d available)",
+			 len, PGRAFT_SERIALIZED_ENTRY_MAX);
+		len = PGRAFT_SERIALIZED_ENTRY_MAX - 1;
+	}
+
 	if (out_len)
-		*out_len = len;
+		*out_len = (size_t) len;
 
 	return result;
 }
@@ -257,27 +338,21 @@ void
 pgraft_record_applied_index(uint64 index)
 {
 	pgraft_worker_state_t *worker_state;
-	pgraft_cluster_t *shm_cluster;
-	
-	/* Get shared memory references */
-	shm_cluster = pgraft_core_get_shared_memory();
-	if (!shm_cluster) {
-		elog(WARNING, "pgraft: failed to get cluster state for recording applied index");
-		return;
-	}
-	
+
 	worker_state = pgraft_worker_get_state();
 	if (!worker_state) {
 		elog(WARNING, "pgraft: failed to get worker state for recording applied index");
 		return;
 	}
-	
-	/* Update the last applied index in shared memory */
-	SpinLockAcquire(&shm_cluster->mutex);
-	worker_state->last_applied_index = index;
-	SpinLockRelease(&shm_cluster->mutex);
-	
-	elog(DEBUG2, "pgraft: recorded applied index %lu in shared memory", index);
+
+	/*
+	 * Plain atomic store: the field is not covered by the worker-state
+	 * spinlock (which guards the command/status queues), and a single 64-bit
+	 * counter needs no lock of its own.
+	 */
+	pg_atomic_write_u64(&worker_state->last_applied_index, index);
+
+	elog(DEBUG2, "pgraft: recorded applied index " UINT64_FORMAT " in shared memory", index);
 }
 
 /*
@@ -287,27 +362,16 @@ uint64
 pgraft_get_applied_index(void)
 {
 	pgraft_worker_state_t *worker_state;
-	pgraft_cluster_t *shm_cluster;
 	uint64 last_applied;
-	
-	/* Get shared memory references */
-	shm_cluster = pgraft_core_get_shared_memory();
-	if (!shm_cluster) {
-		elog(WARNING, "pgraft: failed to get cluster state for getting applied index");
-		return 0;
-	}
-	
+
 	worker_state = pgraft_worker_get_state();
 	if (!worker_state) {
 		elog(WARNING, "pgraft: failed to get worker state for getting applied index");
 		return 0;
 	}
-	
-	/* Get the last applied index from shared memory */
-	SpinLockAcquire(&shm_cluster->mutex);
-	last_applied = worker_state->last_applied_index;
-	SpinLockRelease(&shm_cluster->mutex);
-	
+
+	last_applied = pg_atomic_read_u64(&worker_state->last_applied_index);
+
 	return last_applied;
 }
 
@@ -333,60 +397,115 @@ pgraft_apply_shutdown(void)
 
 /*
  * Apply KV operation from JSON data
+ *
+ * Returns PGRAFT_APPLY_OK, PGRAFT_APPLY_REJECTED (the entry is invalid in a
+ * way every node sees alike; the applied index still moves past it) or
+ * PGRAFT_APPLY_RETRY (a local failure; the caller must retry this entry
+ * before applying anything later).
  */
 int
 pgraft_apply_kv_operation(uint64 raft_index, const char *json_data, size_t len)
 {
 	char *key = NULL;
 	char *value = NULL;
+	char *client_id = NULL;
+	const char *reject_reason = NULL;
 	int op_type = -1;
-	int result = 0;
+	int kv_result = PGRAFT_KV_OK;
+	int result = PGRAFT_APPLY_OK;
 	
-	elog(LOG, "pgraft: applying KV operation from JSON at index %lu", raft_index);
+	elog(DEBUG1, "pgraft: applying KV operation from raft entry " UINT64_FORMAT, raft_index);
+	
+	client_id = pgraft_json_get_string_field(json_data, "client_id");
+	
+	/*
+	 * Already reflected in the store: this is a retry after the change was
+	 * made in shared memory but could not be saved, or a redelivery after a
+	 * restart.  Applying it again would bump versions a second time, so only
+	 * make sure the store is on disk.
+	 */
+	if ((int64_t) raft_index <= pgraft_kv_get_last_applied_index())
+	{
+		if (pgraft_kv_save_to_disk_default() != 0)
+			result = PGRAFT_APPLY_RETRY;
+		else if (client_id)
+			pgraft_mark_command_applied(client_id);
+		goto done;
+	}
 	
 	/* Parse JSON to extract operation details using json-c */
 	if (pgraft_json_parse_kv_operation(json_data, len, &op_type, &key, &value) != 0) {
-		elog(WARNING, "pgraft: failed to parse KV operation JSON");
-		return -1;
+		reject_reason = "malformed key/value entry";
+		result = PGRAFT_APPLY_REJECTED;
+		goto done;
 	}
 	
-	/* Apply the operation to the local KV store with error handling */
 	switch (op_type) {
 		case PGRAFT_KV_PUT:
 			if (!key || !value) {
-				elog(ERROR, "pgraft: invalid PUT operation parameters (key=%p, value=%p)", key, value);
-				result = -1;
+				reject_reason = "key/value PUT entry without key or value";
+				result = PGRAFT_APPLY_REJECTED;
 				break;
 			}
-			result = pgraft_kv_put_local(key, value);
-			if (result == 0) {
-				elog(LOG, "pgraft: applied KV PUT operation: key='%s', value='%s'", key, value);
-			} else {
-				elog(ERROR, "pgraft: failed to apply KV PUT operation: key='%s', value='%s', error=%d", key, value, result);
-			}
+			kv_result = pgraft_kv_put_local(key, value, (int64_t) raft_index);
 			break;
 		case PGRAFT_KV_DELETE:
 			if (!key) {
-				elog(ERROR, "pgraft: invalid DELETE operation parameters (key=%p)", key);
-				result = -1;
+				reject_reason = "key/value DELETE entry without key";
+				result = PGRAFT_APPLY_REJECTED;
 				break;
 			}
-			result = pgraft_kv_delete_local(key);
-			if (result == 0) {
-				elog(LOG, "pgraft: applied KV DELETE operation: key='%s'", key);
-			} else {
-				elog(ERROR, "pgraft: failed to apply KV DELETE operation: key='%s', error=%d", key, result);
+			kv_result = pgraft_kv_delete_local(key, (int64_t) raft_index);
+			if (kv_result == PGRAFT_KV_NOT_FOUND)
+			{
+				/* Key was not there: the same no-op on every node. */
+				elog(DEBUG1, "pgraft: KV DELETE for missing key '%s'", key);
+				kv_result = PGRAFT_KV_OK;
 			}
 			break;
 		default:
-			elog(ERROR, "pgraft: unsupported KV operation type: %d", op_type);
-			result = -1;
+			reject_reason = "unsupported key/value operation";
+			result = PGRAFT_APPLY_REJECTED;
 			break;
 	}
 	
-	/* Clean up allocated strings */
+	if (result == PGRAFT_APPLY_OK)
+	{
+		if (kv_result == PGRAFT_KV_OK)
+			elog(DEBUG1, "pgraft: applied KV entry " UINT64_FORMAT, raft_index);
+		else if (kv_result == PGRAFT_KV_REJECTED)
+		{
+			/* Key or value too long, or the store is full. */
+			reject_reason = "key/value entry refused by the store (too long, or the store is full)";
+			result = PGRAFT_APPLY_REJECTED;
+		}
+		else
+			result = PGRAFT_APPLY_RETRY;	/* could not be saved */
+	}
+	
+	if (result == PGRAFT_APPLY_REJECTED)
+	{
+		elog(WARNING, "pgraft: rejecting raft entry " UINT64_FORMAT ": %s",
+			 raft_index, reject_reason);
+		/* Move the persisted applied index past it, like any other entry. */
+		if (pgraft_kv_advance_applied_index((int64_t) raft_index) != PGRAFT_KV_OK)
+			result = PGRAFT_APPLY_RETRY;
+		else if (client_id)
+			pgraft_mark_command_rejected(client_id, reject_reason);
+	}
+	else if (result == PGRAFT_APPLY_OK && client_id)
+	{
+		/*
+		 * Let a backend waiting in pgraft.kv_put()/kv_delete() on this node
+		 * know that its entry has been committed and applied.
+		 */
+		pgraft_mark_command_applied(client_id);
+	}
+	
+done:
 	if (key) pfree(key);
 	if (value) pfree(value);
+	if (client_id) pfree(client_id);
 	
 	return result;
 }
