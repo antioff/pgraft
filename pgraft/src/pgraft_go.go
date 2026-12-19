@@ -13,11 +13,33 @@ package main
 
 /*
 #cgo CFLAGS: -I../include
+// On macOS the c-shared linker rejects undefined symbols by default; allow the
+// callback below to be resolved at load time from the globally-loaded pgraft
+// extension. On ELF platforms shared objects permit undefined symbols already.
+#cgo darwin LDFLAGS: -Wl,-undefined,dynamic_lookup
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
 
-// No external C callbacks - we'll use file-based IPC or shared memory
+// Callback into the pgraft C extension to enqueue a committed Raft entry for
+// application by the background worker. Defined in pgraft_go_callbacks.c and
+// resolved from the globally-loaded pgraft extension at dlopen time.
+extern int pgraft_enqueue_for_apply_from_go(unsigned long long raft_index, const char *data, unsigned long data_len);
+
+// Largest entry payload the C apply queue accepts; larger proposals are refused.
+extern unsigned long pgraft_apply_max_payload_from_go(void);
+
+// Read back the highest Raft index the C layer has already applied locally, so
+// raft can be configured with Applied and skip redelivering that history.
+extern unsigned long long pgraft_applied_index_from_go(void);
+
+// Raft snapshots of the state machine (see pgraft_go_callbacks.c): queue the
+// restore of a snapshot image in log order with the committed entries, ask
+// the worker to serialize the state machine once it has applied an index,
+// and collect the image it produced.
+extern int pgraft_enqueue_snapshot_restore_from_go(unsigned long long raft_index, char *data, unsigned long data_len);
+extern int pgraft_enqueue_snapshot_take_from_go(unsigned long long raft_index);
+extern char *pgraft_take_snapshot_from_go(unsigned long long *raft_index, unsigned long *data_len);
 
 typedef struct pgraft_go_cluster_member {
 	char   *name;
@@ -89,20 +111,26 @@ typedef struct pgraft_go_config {
 import "C"
 
 import (
-	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"io/ioutil"
 	"log"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"sort"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -110,58 +138,8 @@ import (
 
 	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
+	"go.etcd.io/raft/v3/tracker"
 )
-
-// ClusterMember represents a member in the initial cluster configuration
-type ClusterMember struct {
-	Name    string
-	PeerURL string
-}
-
-// parseInitialCluster parses the initial-cluster configuration string
-// Format: "member1=http://peer1:2380,member2=http://peer2:2380"
-// Returns a map of member names to peer URLs
-func parseInitialCluster(initialCluster string) (map[string]string, error) {
-	if initialCluster == "" {
-		return nil, fmt.Errorf("initial_cluster is empty")
-	}
-
-	members := make(map[string]string)
-
-	// Split by comma to get individual members
-	memberStrs := strings.Split(initialCluster, ",")
-
-	for _, memberStr := range memberStrs {
-		memberStr = strings.TrimSpace(memberStr)
-		if memberStr == "" {
-			continue
-		}
-
-		// Split by '=' to separate name and URL
-		parts := strings.SplitN(memberStr, "=", 2)
-		if len(parts) != 2 {
-			return nil, fmt.Errorf("invalid member format: %s (expected name=url)", memberStr)
-		}
-
-		name := strings.TrimSpace(parts[0])
-		peerURL := strings.TrimSpace(parts[1])
-
-		if name == "" || peerURL == "" {
-			return nil, fmt.Errorf("empty name or URL in member: %s", memberStr)
-		}
-
-		// Validate URL format
-		if !strings.HasPrefix(peerURL, "http://") && !strings.HasPrefix(peerURL, "https://") {
-			return nil, fmt.Errorf("invalid peer URL format: %s (must start with http:// or https://)", peerURL)
-		}
-
-		members[name] = peerURL
-		logInfo("parsed cluster member: %s -> %s", name, peerURL)
-	}
-
-	logInfo("parsed initial_cluster with %d members", len(members))
-	return members, nil
-}
 
 // ManagedConnection wraps a net.Conn with a mutex for safe concurrent access.
 // It also tracks the last activity time for connection management.
@@ -181,20 +159,49 @@ type ClusterState struct {
 	CommitIndex uint64            `json:"commit_index"`
 }
 
-// PersistentStorage wraps MemoryStorage with disk persistence
+// PersistentStorage wraps MemoryStorage with disk persistence: an
+// append-only write-ahead log (see "Raft write-ahead log" below).
 type PersistentStorage struct {
 	*raft.MemoryStorage
 	dataDir string
 	nodeID  uint64
-	mu      sync.RWMutex
+
+	mu     sync.Mutex // serializes writers of the log file
+	wal    *os.File   // open for appending
+	size   int64      // length of the valid log
+	broken error      // set once the log can no longer be trusted
+	closed bool       // set by Close
 }
 
-// StorageState represents the persistent state
+// StorageState is the layout of the JSON state file that this storage
+// replaced; it is read only to migrate an existing node.
 type StorageState struct {
 	HardState raftpb.HardState `json:"hard_state"`
 	Entries   []raftpb.Entry   `json:"entries"`
 	Snapshot  *raftpb.Snapshot `json:"snapshot,omitempty"`
 }
+
+// maxRaftMessageBytes caps the size of a single length-prefixed frame read
+// from a peer.  The length prefix is attacker-controlled - the listener has no
+// authentication, so anything that can reach the peer port can send one - and
+// an unbounded make([]byte, msgLen) on a uint32 lets a single frame request up
+// to 4 GiB.  This is comfortably above MaxSizePerMsg (1 MiB) plus protobuf
+// overhead, and above the largest MsgSnap: a snapshot carries the whole
+// key/value store, which is bounded at 1000 entries and serializes to about
+// 1.3 MiB.
+const maxRaftMessageBytes = 64 << 20 // 64 MiB
+
+// tickInterval is how often tickLoop calls Tick().  The election timeout and
+// heartbeat interval are converted to ticks with it.
+const tickInterval = 100 * time.Millisecond
+
+// Deadlines for peer I/O.  A write with no deadline blocks the single Ready
+// consumer indefinitely when a peer is partitioned but its socket never
+// errors, which stalls the whole node.
+const (
+	peerWriteTimeout = 5 * time.Second
+	peerReadTimeout  = 2 * time.Second
+)
 
 // Global state following etcd-io/raft patterns
 var (
@@ -203,26 +210,53 @@ var (
 	raftConfig  *raft.Config
 	raftCtx     context.Context
 	raftCancel  context.CancelFunc
-	raftTicker  *time.Ticker
-	raftDone    chan struct{}
 
 	// Communication channels
 	messageChan     chan raftpb.Message // Channel for incoming Raft messages
 	stopChan        chan struct{}
-	recordErrorChan chan error
 	reconnectChan   chan uint64 // New channel for reconnection requests
 
 	// Cluster state and synchronization
 	initialized int32
 	running     int32
-	tickCount   uint64 // Counter for periodic logging
 	raftMutex   sync.RWMutex
 	nodesMutex  sync.RWMutex
 	connections map[uint64]*ManagedConnection
 )
 
+// Peer activity.  peerLastHeard records when a raft message last arrived from
+// each peer, and peerActivityWindow is the election timeout in wall-clock
+// time: a peer that has been silent for longer than that is not active.
+//
+// This is deliberately not raft's Progress.RecentActive.  With CheckQuorum
+// raft clears that flag for every follower at each quorum check and sets it
+// again only when the follower's next message arrives, so a reader that looks
+// just after a check sees a healthy follower as inactive.
+var (
+	peerLastHeard      = make(map[uint64]time.Time)
+	peerLastHeardMutex sync.RWMutex
+	peerActivityWindow time.Duration
+)
+
+// notePeerHeard records that a raft message from the peer has just arrived.
+func notePeerHeard(id uint64) {
+	now := time.Now()
+	peerLastHeardMutex.Lock()
+	peerLastHeard[id] = now
+	peerLastHeardMutex.Unlock()
+}
+
+// peerHeardRecently says whether a raft message arrived from the peer within
+// the last election timeout.
+func peerHeardRecently(id uint64, now time.Time) bool {
+	peerLastHeardMutex.RLock()
+	last, ok := peerLastHeard[id]
+	peerLastHeardMutex.RUnlock()
+	return ok && now.Sub(last) <= peerActivityWindow
+}
+
 // Debug logging control
-var debugEnabled bool = false
+var debugEnabled atomic.Bool
 
 func logMessage(level string, format string, args ...interface{}) {
 	msg := fmt.Sprintf(format, args...)
@@ -241,7 +275,13 @@ func logWarning(format string, args ...interface{}) {
 	logMessage("WARNING", format, args...)
 }
 
-// NewPersistentStorage creates a new persistent storage
+// NewPersistentStorage opens the node's raft storage in dataDir, migrating a
+// JSON state file left by an earlier version, and recovers its contents.
+//
+// Only the absence of any state means a fresh start.  State that exists but
+// cannot be read holds the term and vote this node has already given out,
+// and starting without them would let it vote twice in the same term, so it
+// is an error.
 func NewPersistentStorage(nodeID uint64, dataDir string) (*PersistentStorage, error) {
 	ps := &PersistentStorage{
 		MemoryStorage: raft.NewMemoryStorage(),
@@ -249,17 +289,13 @@ func NewPersistentStorage(nodeID uint64, dataDir string) (*PersistentStorage, er
 		nodeID:        nodeID,
 	}
 
-	// Create data directory if it doesn't exist
-	if err := os.MkdirAll(dataDir, 0755); err != nil {
+	if err := os.MkdirAll(dataDir, 0700); err != nil {
 		return nil, fmt.Errorf("failed to create data directory: %v", err)
 	}
 
-	// Load existing state from disk
-	if err := ps.loadFromDisk(); err != nil {
-		logWarning("failed to load state from disk: %v", err)
-		// Continue with empty state
+	if err := ps.open(); err != nil {
+		return nil, fmt.Errorf("cannot load raft state from %s: %v", ps.walPath(), err)
 	}
-
 	return ps, nil
 }
 
@@ -268,15 +304,16 @@ func (ps *PersistentStorage) getStatePath() string {
 	return filepath.Join(ps.dataDir, fmt.Sprintf("node_%d_state.json", ps.nodeID))
 }
 
-// loadFromDisk loads the persistent state from disk
-func (ps *PersistentStorage) loadFromDisk() error {
-	ps.mu.Lock()
-	defer ps.mu.Unlock()
-
+// loadLegacyJSON loads the JSON state file written by earlier versions into
+// the in-memory storage.  It returns nil if there is no such file.
+func (ps *PersistentStorage) loadLegacyJSON() error {
 	statePath := ps.getStatePath()
-	if _, err := os.Stat(statePath); os.IsNotExist(err) {
-		logInfo("no existing state file found for node %d", ps.nodeID)
-		return nil // No state file exists, start fresh
+	if _, err := os.Stat(statePath); err != nil {
+		if os.IsNotExist(err) {
+			logInfo("no existing state file found for node %d", ps.nodeID)
+			return nil // No state file exists, start fresh
+		}
+		return fmt.Errorf("failed to stat state file: %v", err)
 	}
 
 	data, err := ioutil.ReadFile(statePath)
@@ -289,22 +326,49 @@ func (ps *PersistentStorage) loadFromDisk() error {
 		return fmt.Errorf("failed to unmarshal state: %v", err)
 	}
 
-	// Restore HardState with validation
+	// Restore the snapshot FIRST: it establishes the log's lower bound, and the
+	// HardState validation below needs to know about it. (Doing this after
+	// SetHardState also risks ApplySnapshot resetting state we just restored.)
+	snapshotIndex := uint64(0)
+	if state.Snapshot != nil && !raft.IsEmptySnap(*state.Snapshot) {
+		if err := ps.MemoryStorage.ApplySnapshot(*state.Snapshot); err != nil {
+			return fmt.Errorf("failed to apply snapshot: %v", err)
+		}
+		snapshotIndex = state.Snapshot.Metadata.Index
+		logInfo("restored snapshot for node %d: index=%d, term=%d",
+			ps.nodeID, snapshotIndex, state.Snapshot.Metadata.Term)
+	}
+
+	// Restore log entries before HardState, so the commit validation can see
+	// the real upper bound of the log.
+	if len(state.Entries) > 0 {
+		if err := ps.MemoryStorage.Append(state.Entries); err != nil {
+			return fmt.Errorf("failed to append entries: %v", err)
+		}
+		logInfo("Restored %d log entries for node %d", len(state.Entries), ps.nodeID)
+	}
+
+	// Restore HardState, clamping Commit only to a genuinely higher bound.
+	//
+	// Commit must never be lowered below what is already durable: a snapshot at
+	// index N means everything through N is committed even with no entries in
+	// the log, so the old "no entries, so reset Commit to 0" rule un-committed
+	// committed data. Only clamp downward when Commit really does exceed
+	// everything we hold.
 	if !raft.IsEmptyHardState(state.HardState) {
-		// Validate commit index before restoring
 		validatedHardState := state.HardState
+
+		maxIndex := snapshotIndex
 		if len(state.Entries) > 0 {
-			maxEntryIndex := state.Entries[len(state.Entries)-1].Index
-			if validatedHardState.Commit > maxEntryIndex {
-				logWarning("WARNING: HardState.Commit (%d) exceeds max entry index (%d), clamping to %d",
-					validatedHardState.Commit, maxEntryIndex, maxEntryIndex)
-				validatedHardState.Commit = maxEntryIndex
+			if last := state.Entries[len(state.Entries)-1].Index; last > maxIndex {
+				maxIndex = last
 			}
-		} else if validatedHardState.Commit > 0 {
-			// No entries but commit > 0, reset to 0
-			logWarning("WARNING: HardState.Commit (%d) but no entries, resetting to 0",
-				validatedHardState.Commit)
-			validatedHardState.Commit = 0
+		}
+
+		if validatedHardState.Commit > maxIndex {
+			logWarning("HardState.Commit (%d) exceeds highest known index (%d), clamping",
+				validatedHardState.Commit, maxIndex)
+			validatedHardState.Commit = maxIndex
 		}
 
 		if err := ps.MemoryStorage.SetHardState(validatedHardState); err != nil {
@@ -314,199 +378,625 @@ func (ps *PersistentStorage) loadFromDisk() error {
 			ps.nodeID, validatedHardState.Term, validatedHardState.Vote, validatedHardState.Commit)
 	}
 
-	// Restore Snapshot if present
-	if state.Snapshot != nil && !raft.IsEmptySnap(*state.Snapshot) {
-		if err := ps.MemoryStorage.ApplySnapshot(*state.Snapshot); err != nil {
-			return fmt.Errorf("failed to apply snapshot: %v", err)
-		}
-		logInfo("restored snapshot for node %d: index=%d, term=%d",
-			ps.nodeID, state.Snapshot.Metadata.Index, state.Snapshot.Metadata.Term)
-	}
-
-	// Restore log entries
-	if len(state.Entries) > 0 {
-		if err := ps.MemoryStorage.Append(state.Entries); err != nil {
-			return fmt.Errorf("failed to append entries: %v", err)
-		}
-		logInfo("Restored %d log entries for node %d", len(state.Entries), ps.nodeID)
-	}
-
 	return nil
 }
 
-// Global persistence failure tracking (FIX #3: Monitoring)
+// Global persistence failure tracking. lastPersistenceError/Time are plain
+// (non-atomic) values read and written from several goroutines, so they need
+// their own mutex; the counter is atomic.
 var (
 	persistenceFailureCount int64
+	persistenceMutex        sync.Mutex
 	lastPersistenceError    string
 	lastPersistenceTime     time.Time
 )
 
-// saveToDisk saves the current state to disk
-func (ps *PersistentStorage) saveToDisk() error {
-	ps.mu.RLock()
-	defer ps.mu.RUnlock()
+func recordPersistenceFailure(err error) {
+	count := atomic.AddInt64(&persistenceFailureCount, 1)
 
-	// Get current state from memory storage
-	hardState, _, err := ps.MemoryStorage.InitialState()
+	persistenceMutex.Lock()
+	lastPersistenceError = err.Error()
+	persistenceMutex.Unlock()
+
+	logError("persistence failure #%d: %v", count, err)
+}
+
+// writeFileSync writes data to path and fsyncs it before returning, so that a
+// subsequent rename really does publish durable bytes.
+func writeFileSync(path string, data []byte, perm os.FileMode) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
 	if err != nil {
-		atomic.AddInt64(&persistenceFailureCount, 1)
-		lastPersistenceError = err.Error()
-		return fmt.Errorf("failed to get initial state: %v", err)
+		return err
 	}
 
-	firstIndex, err := ps.MemoryStorage.FirstIndex()
-	if err != nil {
-		atomic.AddInt64(&persistenceFailureCount, 1)
-		lastPersistenceError = err.Error()
-		return fmt.Errorf("failed to get first index: %v", err)
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
 	}
 
-	lastIndex, err := ps.MemoryStorage.LastIndex()
-	if err != nil {
-		atomic.AddInt64(&persistenceFailureCount, 1)
-		lastPersistenceError = err.Error()
-		return fmt.Errorf("failed to get last index: %v", err)
+	// The whole point of this function: without Sync the bytes may sit in the
+	// page cache, and a crash can lose HardState (term/vote) or log entries
+	// that raft has already been told are durable.
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
 	}
 
-	var entries []raftpb.Entry
-	if lastIndex >= firstIndex {
-		entries, err = ps.MemoryStorage.Entries(firstIndex, lastIndex+1, 0)
-		if err != nil {
-			atomic.AddInt64(&persistenceFailureCount, 1)
-			lastPersistenceError = err.Error()
-			return fmt.Errorf("failed to get entries: %v", err)
+	return f.Close()
+}
+
+// syncDir fsyncs a directory so that a rename within it is itself durable.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	if err := d.Sync(); err != nil {
+		d.Close()
+		return err
+	}
+	return d.Close()
+}
+
+// Raft write-ahead log.
+//
+// The raft state lives in one append-only file, node_<id>.wal.  It used to
+// be a JSON file that was rewritten in full, with fsync, on every append and
+// every HardState change, so every write cost as much as the whole log.  Now
+// a Ready appends just its own records and syncs once.
+//
+// Each record is
+//
+//	length (4 bytes) | CRC-32C (4 bytes) | type (1 byte) | payload
+//
+// where length counts the type byte and the payload, and the CRC covers the
+// same bytes.  Record types:
+//
+//	walHardState  a raftpb.HardState
+//	walEntry      one raftpb.Entry
+//	walSnapshot   the log's base (index and term of the entry just before
+//	              the first one held) followed by a raftpb.Snapshot
+//
+// Replaying the records in order into an empty MemoryStorage rebuilds it:
+// entries overwrite conflicting ones exactly as Append does, and a snapshot
+// record discards everything before it.  When the log is compacted or a
+// snapshot is taken, the file is rewritten as a checkpoint - one snapshot
+// record, the HardState and the remaining entries - into a temporary file
+// that is synced and renamed over the old one, so the file stays bounded and
+// a crash leaves either the old or the new one.
+//
+// On startup a damaged record is a hard error, except at the very end of the
+// file: a record that runs past the end, or a final record whose CRC does
+// not match, is what a crash in the middle of an append leaves behind, and
+// it is cut off.  Nothing after it was ever acknowledged.
+const (
+	walHardState byte = 1
+	walEntry     byte = 2
+	walSnapshot  byte = 3
+
+	walHeaderSize    = 8
+	walMaxRecordSize = 1 << 30
+)
+
+var walCRCTable = crc32.MakeTable(crc32.Castagnoli)
+
+func (ps *PersistentStorage) walPath() string {
+	return filepath.Join(ps.dataDir, fmt.Sprintf("node_%d.wal", ps.nodeID))
+}
+
+// appendWALRecord appends one encoded record to buf.
+func appendWALRecord(buf []byte, typ byte, payload []byte) []byte {
+	var hdr [walHeaderSize]byte
+	binary.BigEndian.PutUint32(hdr[0:4], uint32(1+len(payload)))
+	crc := crc32.Update(0, walCRCTable, []byte{typ})
+	crc = crc32.Update(crc, walCRCTable, payload)
+	binary.BigEndian.PutUint32(hdr[4:8], crc)
+	buf = append(buf, hdr[:]...)
+	buf = append(buf, typ)
+	return append(buf, payload...)
+}
+
+func walHardStateRecord(buf []byte, hs raftpb.HardState) ([]byte, error) {
+	data, err := hs.Marshal()
+	if err != nil {
+		return nil, err
+	}
+	return appendWALRecord(buf, walHardState, data), nil
+}
+
+func walEntryRecords(buf []byte, entries []raftpb.Entry) ([]byte, error) {
+	const payloadOffset = walHeaderSize + 1
+	size := 0
+	for i := range entries {
+		size += payloadOffset + entries[i].Size()
+	}
+	buf = slices.Grow(buf, size)
+	for i := range entries {
+		end := len(buf) + payloadOffset + entries[i].Size()
+		record := buf[len(buf):end]
+		// Marshal directly into the final record instead of allocating and copying a payload.
+		if _, err := entries[i].MarshalToSizedBuffer(record[payloadOffset:]); err != nil {
+			return nil, err
+		}
+		record[walHeaderSize] = walEntry
+		binary.BigEndian.PutUint32(record[0:4], uint32(len(record)-walHeaderSize))
+		binary.BigEndian.PutUint32(record[4:8], crc32.Checksum(record[walHeaderSize:], walCRCTable))
+		buf = buf[:end]
+	}
+	return buf, nil
+}
+
+func walSnapshotRecord(buf []byte, baseIndex, baseTerm uint64, snap raftpb.Snapshot) ([]byte, error) {
+	data, err := snap.Marshal()
+	if err != nil {
+		return nil, err
+	}
+	payload := make([]byte, 16, 16+len(data))
+	binary.BigEndian.PutUint64(payload[0:8], baseIndex)
+	binary.BigEndian.PutUint64(payload[8:16], baseTerm)
+	return appendWALRecord(buf, walSnapshot, append(payload, data...)), nil
+}
+
+// walRecord is one record read back from the log.
+type walRecord struct {
+	typ     byte
+	payload []byte
+}
+
+// readWAL splits the contents of a log file into records.  It returns the
+// records and the length of the valid prefix; if that is shorter than data,
+// the rest is a torn final record that the caller must cut off.  A damaged
+// record anywhere else is an error.
+func readWAL(data []byte) ([]walRecord, int64, error) {
+	var records []walRecord
+	off := 0
+	for off < len(data) {
+		rest := len(data) - off
+		if rest < walHeaderSize {
+			return records, int64(off), nil // torn header
+		}
+		length := int(binary.BigEndian.Uint32(data[off : off+4]))
+		crc := binary.BigEndian.Uint32(data[off+4 : off+8])
+
+		if length == 0 {
+			if allZero(data[off:]) {
+				return records, int64(off), nil // zero-filled tail
+			}
+			return nil, 0, fmt.Errorf("invalid record length 0 at offset %d", off)
+		}
+		if walHeaderSize+length > rest {
+			return records, int64(off), nil // runs past the end
+		}
+		if length > walMaxRecordSize {
+			return nil, 0, fmt.Errorf("invalid record length %d at offset %d", length, off)
+		}
+
+		body := data[off+walHeaderSize : off+walHeaderSize+length]
+		if crc32.Checksum(body, walCRCTable) != crc {
+			if off+walHeaderSize+length == len(data) {
+				return records, int64(off), nil // torn final record
+			}
+			return nil, 0, fmt.Errorf("checksum mismatch in record at offset %d", off)
+		}
+
+		records = append(records, walRecord{typ: body[0], payload: body[1:]})
+		off += walHeaderSize + length
+	}
+	return records, int64(off), nil
+}
+
+func allZero(b []byte) bool {
+	for _, c := range b {
+		if c != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// replayWAL rebuilds a MemoryStorage from log records.
+func replayWAL(ms *raft.MemoryStorage, records []walRecord) error {
+	var pending *raftpb.Snapshot // snapshot taken above the log's base
+
+	for i, rec := range records {
+		switch rec.typ {
+		case walHardState:
+			var hs raftpb.HardState
+			if err := hs.Unmarshal(rec.payload); err != nil {
+				return fmt.Errorf("record %d: bad HardState: %v", i, err)
+			}
+			if err := ms.SetHardState(hs); err != nil {
+				return fmt.Errorf("record %d: %v", i, err)
+			}
+
+		case walEntry:
+			var e raftpb.Entry
+			if err := e.Unmarshal(rec.payload); err != nil {
+				return fmt.Errorf("record %d: bad entry: %v", i, err)
+			}
+			last, _ := ms.LastIndex()
+			if e.Index > last+1 {
+				return fmt.Errorf("record %d: entry %d leaves a gap after %d", i, e.Index, last)
+			}
+			if err := ms.Append([]raftpb.Entry{e}); err != nil {
+				return fmt.Errorf("record %d: %v", i, err)
+			}
+
+		case walSnapshot:
+			if len(rec.payload) < 16 {
+				return fmt.Errorf("record %d: short snapshot record", i)
+			}
+			baseIndex := binary.BigEndian.Uint64(rec.payload[0:8])
+			baseTerm := binary.BigEndian.Uint64(rec.payload[8:16])
+			var snap raftpb.Snapshot
+			if err := snap.Unmarshal(rec.payload[16:]); err != nil {
+				return fmt.Errorf("record %d: bad snapshot: %v", i, err)
+			}
+
+			// Reset the log to start after the base.  When the snapshot is
+			// at the base it is the base; otherwise the base carries the
+			// snapshot's configuration, and the snapshot itself is restored
+			// once the entries up to it have been replayed.
+			pending = nil
+			start := raftpb.Snapshot{Metadata: raftpb.SnapshotMetadata{
+				Index: baseIndex, Term: baseTerm, ConfState: snap.Metadata.ConfState,
+			}}
+			if !raft.IsEmptySnap(snap) {
+				if snap.Metadata.Index == baseIndex {
+					start = snap
+				} else if snap.Metadata.Index > baseIndex {
+					pending = &snap
+				}
+			}
+			if baseIndex > 0 {
+				if err := ms.ApplySnapshot(start); err != nil && err != raft.ErrSnapOutOfDate {
+					return fmt.Errorf("record %d: %v", i, err)
+				}
+			}
+
+		default:
+			return fmt.Errorf("record %d: unknown type %d", i, rec.typ)
 		}
 	}
 
-	// Get snapshot if available
-	snapshot, err := ps.MemoryStorage.Snapshot()
-	var snapshotPtr *raftpb.Snapshot
-	if err == nil && !raft.IsEmptySnap(snapshot) {
-		snapshotPtr = &snapshot
+	if pending != nil {
+		cs := pending.Metadata.ConfState
+		if _, err := ms.CreateSnapshot(pending.Metadata.Index, &cs, pending.Data); err != nil &&
+			err != raft.ErrSnapOutOfDate {
+			return fmt.Errorf("cannot restore snapshot at index %d: %v", pending.Metadata.Index, err)
+		}
 	}
 
-	// CRITICAL FIX: Validate that commit index doesn't exceed available entries
-	// If HardState.Commit > lastIndex, clamp it to lastIndex to prevent corruption
-	validatedHardState := hardState
-	if validatedHardState.Commit > lastIndex {
-		logWarning("WARNING: HardState.Commit (%d) exceeds lastIndex (%d), clamping to %d to prevent corruption",
-			validatedHardState.Commit, lastIndex, lastIndex)
-		validatedHardState.Commit = lastIndex
+	// The commit index may not point past the log we actually hold.
+	hs, _, _ := ms.InitialState()
+	last, _ := ms.LastIndex()
+	if hs.Commit > last {
+		logWarning("HardState.Commit (%d) exceeds the last log index (%d), clamping", hs.Commit, last)
+		hs.Commit = last
+		if err := ms.SetHardState(hs); err != nil {
+			return err
+		}
 	}
-
-	state := StorageState{
-		HardState: validatedHardState,
-		Entries:   entries,
-		Snapshot:  snapshotPtr,
-	}
-
-	data, err := json.MarshalIndent(state, "", "  ")
-	if err != nil {
-		atomic.AddInt64(&persistenceFailureCount, 1)
-		lastPersistenceError = err.Error()
-		return fmt.Errorf("failed to marshal state: %v", err)
-	}
-
-	statePath := ps.getStatePath()
-	tmpPath := statePath + ".tmp"
-
-	// Write to temporary file first, then rename for atomic update
-	if err := ioutil.WriteFile(tmpPath, data, 0644); err != nil {
-		atomic.AddInt64(&persistenceFailureCount, 1)
-		lastPersistenceError = err.Error()
-		logError("persistence failure #%d: %v",
-			atomic.LoadInt64(&persistenceFailureCount), err)
-		return fmt.Errorf("failed to write temporary state file: %v", err)
-	}
-
-	if err := os.Rename(tmpPath, statePath); err != nil {
-		atomic.AddInt64(&persistenceFailureCount, 1)
-		lastPersistenceError = err.Error()
-		logError("persistence failure #%d: %v",
-			atomic.LoadInt64(&persistenceFailureCount), err)
-		return fmt.Errorf("failed to rename state file: %v", err)
-	}
-
-	// FIX #3: Track successful persistence
-	lastPersistenceTime = time.Now()
-	if atomic.LoadInt64(&persistenceFailureCount) > 0 {
-		logInfo("persistence recovered after %d failures",
-			atomic.LoadInt64(&persistenceFailureCount))
-		atomic.StoreInt64(&persistenceFailureCount, 0)
-	}
-
 	return nil
 }
 
-// SetHardState sets the hard state and persists it
+// open recovers the storage from the log, migrating a JSON state file first
+// if that is all there is, and opens the log for appending.
+func (ps *PersistentStorage) open() error {
+	path := ps.walPath()
+	legacy := ps.getStatePath()
+
+	data, err := os.ReadFile(path)
+	switch {
+	case err == nil:
+		records, valid, err := readWAL(data)
+		if err != nil {
+			return err
+		}
+		if valid < int64(len(data)) {
+			logWarning("discarding %d bytes of a torn record at the end of %s",
+				int64(len(data))-valid, path)
+			if err := os.Truncate(path, valid); err != nil {
+				return fmt.Errorf("cannot truncate torn record: %v", err)
+			}
+		}
+		if err := replayWAL(ps.MemoryStorage, records); err != nil {
+			return err
+		}
+		// A migration that wrote the log but stopped before renaming the
+		// old file leaves it behind; the log is authoritative.
+		if _, err := os.Stat(legacy); err == nil {
+			if err := retireLegacyState(legacy, ps.dataDir); err != nil {
+				return err
+			}
+		}
+
+	case os.IsNotExist(err):
+		if _, err := os.Stat(legacy); err == nil {
+			// Upgrade from the JSON state file, once.
+			if err := ps.loadLegacyJSON(); err != nil {
+				return fmt.Errorf("cannot migrate %s: %v", legacy, err)
+			}
+			if err := ps.checkpointLocked(); err != nil {
+				return fmt.Errorf("cannot migrate %s: %v", legacy, err)
+			}
+			if err := retireLegacyState(legacy, ps.dataDir); err != nil {
+				return err
+			}
+			logInfo("migrated raft state from %s to %s", legacy, path)
+		} else if !os.IsNotExist(err) {
+			return fmt.Errorf("failed to stat state file: %v", err)
+		} else {
+			logInfo("no existing raft state for node %d", ps.nodeID)
+		}
+
+	default:
+		return err
+	}
+
+	if ps.wal == nil {
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0600)
+		if err != nil {
+			return err
+		}
+		st, err := f.Stat()
+		if err != nil {
+			f.Close()
+			return err
+		}
+		ps.wal, ps.size = f, st.Size()
+		if err := syncDir(ps.dataDir); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// retireLegacyState renames a migrated JSON state file out of the way, so it
+// is neither read again nor lost.
+func retireLegacyState(legacy, dir string) error {
+	if err := os.Rename(legacy, legacy+".migrated"); err != nil {
+		return fmt.Errorf("cannot rename %s after migration: %v", legacy, err)
+	}
+	return syncDir(dir)
+}
+
+// writeWAL appends encoded records and syncs them.  If the write fails, the
+// file is cut back to where it was, so that a retry does not leave a damaged
+// record in the middle of the log.  A failed fsync cannot be retried safely
+// (the kernel may have dropped the dirty pages), so it makes the storage
+// unusable until the process restarts and replays what is really on disk.
+func (ps *PersistentStorage) writeWAL(buf []byte) error {
+	if ps.broken != nil {
+		return ps.broken
+	}
+	if ps.wal == nil {
+		return errors.New("raft log is closed")
+	}
+	if len(buf) == 0 {
+		return nil
+	}
+
+	if _, err := ps.wal.Write(buf); err != nil {
+		if terr := ps.wal.Truncate(ps.size); terr != nil {
+			ps.broken = fmt.Errorf("raft log is damaged and must be recovered by a restart: "+
+				"write failed (%v) and could not be undone (%v)", err, terr)
+		}
+		recordPersistenceFailure(err)
+		return err
+	}
+	if err := ps.wal.Sync(); err != nil {
+		ps.broken = fmt.Errorf("raft log could not be synced and must be recovered by a restart: %v", err)
+		recordPersistenceFailure(err)
+		return ps.broken
+	}
+	ps.size += int64(len(buf))
+	persistenceSucceeded()
+	return nil
+}
+
+// SaveReady makes the snapshot, entries and HardState of a Ready durable
+// with a single write and a single sync, and then installs them in memory.
+// It can be called again for the same Ready after a failure.
+func (ps *PersistentStorage) SaveReady(snap raftpb.Snapshot, entries []raftpb.Entry, hs raftpb.HardState) error {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+
+	var buf []byte
+	var err error
+	if !raft.IsEmptySnap(snap) {
+		if buf, err = walSnapshotRecord(buf, snap.Metadata.Index, snap.Metadata.Term, snap); err != nil {
+			return err
+		}
+	}
+	if buf, err = walEntryRecords(buf, entries); err != nil {
+		return err
+	}
+	if !raft.IsEmptyHardState(hs) {
+		if buf, err = walHardStateRecord(buf, hs); err != nil {
+			return err
+		}
+	}
+	if err := ps.writeWAL(buf); err != nil {
+		return fmt.Errorf("failed to persist raft state: %w", err)
+	}
+
+	// ErrSnapOutOfDate means memory already holds this snapshot or a newer
+	// one, which is the case when this is a retry.
+	if !raft.IsEmptySnap(snap) {
+		if err := ps.MemoryStorage.ApplySnapshot(snap); err != nil && err != raft.ErrSnapOutOfDate {
+			return err
+		}
+	}
+	if len(entries) > 0 {
+		if err := ps.MemoryStorage.Append(entries); err != nil {
+			return err
+		}
+	}
+	if !raft.IsEmptyHardState(hs) {
+		if err := ps.MemoryStorage.SetHardState(hs); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// SetHardState persists the HardState and then installs it in memory.
 func (ps *PersistentStorage) SetHardState(hs raftpb.HardState) error {
-	if err := ps.MemoryStorage.SetHardState(hs); err != nil {
-		return err
-	}
-
-	// FIX #3: Persist to disk with monitoring
-	if err := ps.saveToDisk(); err != nil {
-		logError("failed to persist hard state: %v", err)
-		logWarning("continuing with in-memory state only (persistence failure count: %d)",
-			atomic.LoadInt64(&persistenceFailureCount))
-		// Don't return error here as the memory operation succeeded
-		// But failures are now tracked and logged
-	}
-
-	return nil
+	return ps.SaveReady(raftpb.Snapshot{}, nil, hs)
 }
 
-// Append appends entries and persists them
+// Append persists entries and then installs them in memory.
 func (ps *PersistentStorage) Append(entries []raftpb.Entry) error {
-	if err := ps.MemoryStorage.Append(entries); err != nil {
-		return err
-	}
-
-	// FIX #3: Persist to disk with monitoring
-	if err := ps.saveToDisk(); err != nil {
-		logError("failed to persist entries: %v", err)
-		logWarning("continuing with in-memory entries only (persistence failure count: %d)",
-			atomic.LoadInt64(&persistenceFailureCount))
-		// Don't return error here as the memory operation succeeded
-		// But failures are now tracked and logged
-	}
-
-	return nil
+	return ps.SaveReady(raftpb.Snapshot{}, entries, raftpb.HardState{})
 }
 
-// ApplySnapshot applies a snapshot and persists it
+// ApplySnapshot persists a snapshot received from the leader and then
+// installs it in memory.
 func (ps *PersistentStorage) ApplySnapshot(snapshot raftpb.Snapshot) error {
-	if err := ps.MemoryStorage.ApplySnapshot(snapshot); err != nil {
-		return err
-	}
-
-	// Persist to disk
-	if err := ps.saveToDisk(); err != nil {
-		logError("failed to persist snapshot: %v", err)
-		// Don't return error here as the memory operation succeeded
-	}
-
-	return nil
+	return ps.SaveReady(snapshot, nil, raftpb.HardState{})
 }
 
-// Compact compacts the log up to compactIndex and persists
+// CreateSnapshot takes a snapshot of the in-memory storage and checkpoints
+// the log so that the snapshot survives a restart.
+func (ps *PersistentStorage) CreateSnapshot(i uint64, cs *raftpb.ConfState, data []byte) (raftpb.Snapshot, error) {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+
+	snap, err := ps.MemoryStorage.CreateSnapshot(i, cs, data)
+	if err != nil {
+		return snap, err
+	}
+	if err := ps.checkpointLocked(); err != nil {
+		return snap, fmt.Errorf("failed to persist snapshot: %w", err)
+	}
+	return snap, nil
+}
+
+// Compact discards the log up to compactIndex and checkpoints it.
 func (ps *PersistentStorage) Compact(compactIndex uint64) error {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+
 	if err := ps.MemoryStorage.Compact(compactIndex); err != nil {
 		return err
 	}
-
-	// Persist to disk
-	if err := ps.saveToDisk(); err != nil {
-		logError("failed to persist after compaction: %v", err)
-		// Don't return error here as the memory operation succeeded
+	if err := ps.checkpointLocked(); err != nil {
+		return fmt.Errorf("failed to persist after compaction: %w", err)
 	}
-
 	return nil
 }
 
-// Close ensures all data is persisted and resources are cleaned up
+// checkpointLocked rewrites the log from the in-memory storage: a snapshot
+// record for the base and the latest snapshot, the HardState, and every
+// entry still held.  The new file is synced and renamed over the old one.
+func (ps *PersistentStorage) checkpointLocked() error {
+	if ps.broken != nil {
+		return ps.broken
+	}
+	if ps.closed {
+		return errors.New("raft log is closed")
+	}
+
+	ms := ps.MemoryStorage
+	first, err := ms.FirstIndex()
+	if err != nil {
+		return err
+	}
+	last, err := ms.LastIndex()
+	if err != nil {
+		return err
+	}
+	baseIndex := first - 1
+	baseTerm, err := ms.Term(baseIndex)
+	if err != nil {
+		return err
+	}
+	snap, err := ms.Snapshot()
+	if err != nil {
+		return err
+	}
+	hs, _, err := ms.InitialState()
+	if err != nil {
+		return err
+	}
+
+	var buf []byte
+	if buf, err = walSnapshotRecord(buf, baseIndex, baseTerm, snap); err != nil {
+		return err
+	}
+	if last >= first {
+		// maxSize must be unbounded, or Entries returns a single entry.
+		entries, err := ms.Entries(first, last+1, math.MaxUint64)
+		if err != nil {
+			return err
+		}
+		if buf, err = walEntryRecords(buf, entries); err != nil {
+			return err
+		}
+	}
+	if !raft.IsEmptyHardState(hs) {
+		if buf, err = walHardStateRecord(buf, hs); err != nil {
+			return err
+		}
+	}
+
+	path := ps.walPath()
+	tmp := path + ".tmp"
+	if err := writeFileSync(tmp, buf, 0600); err != nil {
+		recordPersistenceFailure(err)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		recordPersistenceFailure(err)
+		return err
+	}
+	if err := syncDir(ps.dataDir); err != nil {
+		ps.broken = fmt.Errorf("raft log directory could not be synced and must be recovered by a restart: %v", err)
+		recordPersistenceFailure(err)
+		return ps.broken
+	}
+
+	// The old file handle points at the replaced file.
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		ps.broken = fmt.Errorf("cannot reopen the raft log after a checkpoint: %v", err)
+		return ps.broken
+	}
+	if ps.wal != nil {
+		ps.wal.Close()
+	}
+	ps.wal, ps.size = f, int64(len(buf))
+	persistenceSucceeded()
+	return nil
+}
+
+// Close syncs and closes the log.
 func (ps *PersistentStorage) Close() error {
-	return ps.saveToDisk()
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+
+	if ps.wal == nil {
+		return nil
+	}
+	err := ps.wal.Sync()
+	if cerr := ps.wal.Close(); err == nil {
+		err = cerr
+	}
+	ps.wal = nil
+	ps.closed = true
+	return err
+}
+
+// persistenceSucceeded records a successful write.
+func persistenceSucceeded() {
+	persistenceMutex.Lock()
+	lastPersistenceTime = time.Now()
+	persistenceMutex.Unlock()
+
+	if n := atomic.SwapInt64(&persistenceFailureCount, 0); n > 0 {
+		logInfo("persistence recovered after %d failures", n)
+	}
 }
 
 // Additional required global variables
@@ -524,8 +1014,9 @@ var (
 	connMutex     sync.RWMutex
 	currentNodeID uint64 // Current node's ID (set during init)
 
-	// Cluster state
-	clusterState ClusterState
+	// Cluster state, guarded by clusterStateMu
+	clusterState   ClusterState
+	clusterStateMu sync.Mutex
 
 	// Initial cluster configuration (all members from initial_cluster setting)
 	// This is populated during initialization and never changes
@@ -535,7 +1026,6 @@ var (
 
 	// Error tracking
 	errorCount int64
-	lastError  time.Time
 )
 
 // clusterMember represents a single member in the cluster (name + address)
@@ -560,13 +1050,11 @@ var (
 
 	// Health and monitoring
 	startupTime  time.Time
-	healthStatus string
 )
 
 // Error recording function
 func recordError(err error) {
 	atomic.AddInt64(&errorCount, 1)
-	lastError = time.Now()
 	logError("%v", err)
 }
 
@@ -595,7 +1083,7 @@ func getNetworkLatency() float64 {
 
 // Debug logging function that respects log level
 func debugLog(format string, args ...interface{}) {
-	if debugEnabled {
+	if debugEnabled.Load() {
 		logInfo(format, args...)
 	}
 }
@@ -604,7 +1092,7 @@ func debugLog(format string, args ...interface{}) {
 //
 //export pgraft_go_set_debug
 func pgraft_go_set_debug(enabled C.int) {
-	debugEnabled = (enabled != 0)
+	debugEnabled.Store(enabled != 0)
 }
 
 // Set log output to a file
@@ -646,25 +1134,34 @@ func pgraft_go_start() C.int {
 	runtime.GOMAXPROCS(runtime.NumCPU())
 	logInfo("Go runtime configured: GOMAXPROCS=%d, NumCPU=%d", runtime.GOMAXPROCS(0), runtime.NumCPU())
 
-	// Initialize raftDone channel if not already
-	if raftDone == nil {
-		raftDone = make(chan struct{})
+	// stopChan and raftCtx are created once, by initialization, and never
+	// replaced: they used to be swapped here while goroutines from a
+	// previous start were still reading them.  A stopped node cannot be
+	// started again, because raft's node cannot; the worker process has to
+	// be restarted instead.
+	if atomic.LoadInt32(&stopped) == 1 {
+		logError("raft has been stopped in this process and cannot be started again")
+		return -1
 	}
 
-	// Start only the goroutines that need to run continuously
-	// Ticker is now called from C worker thread via pgraft_go_tick()
-	go raftProcessingLoop()
-	go messageReceiver()
-	go connectionMonitor()
+	// Start the goroutines that run for as long as raft does: the single
+	// Ready consumer, the single tick source, the receiver that steps
+	// incoming messages and the connection monitor.  pgraft_go_stop waits
+	// for them.
+	node, ctx, stop := raftNode, raftCtx, stopChan
+	runGoroutine(func() { raftProcessingLoop() })
+	runGoroutine(func() { tickLoop(node, ctx, stop) })
+	runGoroutine(func() { messageReceiver() })
+	runGoroutine(func() { connectionMonitor() })
 
 	atomic.StoreInt32(&running, 1)
-	logInfo("INFO - Started successfully - Ready processing active, tick will be called from worker")
+	logInfo("raft started: Ready processing and ticking every %v", tickInterval)
 
 	return 0
 }
 
 //export pgraft_go_propose
-func pgraft_go_propose(data *C.char, len C.size_t) C.int {
+func pgraft_go_propose(data *C.char, dataLen C.size_t) C.int {
 	if atomic.LoadInt32(&running) == 0 {
 		logError("cannot propose: raft not running")
 		return -1
@@ -676,45 +1173,46 @@ func pgraft_go_propose(data *C.char, len C.size_t) C.int {
 	}
 
 	// Convert C string to Go bytes
-	goData := C.GoBytes(unsafe.Pointer(data), C.int(len))
+	goData := C.GoBytes(unsafe.Pointer(data), C.int(dataLen))
 
-	logInfo("proposing entry to raft: len=%d, data='%s'", len, string(goData))
+	if err := checkProposalSize(len(goData)); err != nil {
+		logError("cannot propose: %v", err)
+		return -1
+	}
 
-	// Propose to Raft
-	err := raftNode.Propose(raftCtx, goData)
+	// Propose to Raft, without waiting indefinitely for a leader.
+	ctx, cancel := context.WithTimeout(raftCtx, proposeTimeout)
+	err := raftNode.Propose(ctx, goData)
+	cancel()
 	if err != nil {
 		logError("failed to propose to raft: %v", err)
 		return -1
 	}
 
-	logInfo("successfully proposed entry to raft")
+	debugLog("successfully proposed entry to raft")
 	return 0
 }
 
+// pgraft_go_stop shuts raft down for good: it stops the goroutines, closes
+// the peer connections, stops raft's node and makes the storage durable.  It
+// is idempotent, and cleanup_pgraft calls it when the worker exits.
+//
 //export pgraft_go_stop
 func pgraft_go_stop() C.int {
-	raftMutex.Lock()
-	defer raftMutex.Unlock()
-
-	if atomic.LoadInt32(&running) == 0 {
-		logInfo("WARNING - Already stopped")
+	if !atomic.CompareAndSwapInt32(&stopped, 0, 1) {
+		return 0
+	}
+	if atomic.LoadInt32(&initialized) == 0 {
 		return 0
 	}
 
-	// Signal shutdown
+	// Not under raftMutex: the receiver takes it to step messages, and we
+	// are about to wait for the receiver to exit.
+	atomic.StoreInt32(&running, 0)
 	close(stopChan)
+	raftCancel()
 
-	// Stop ticker
-	if raftTicker != nil {
-		raftTicker.Stop()
-	}
-
-	// Cancel context
-	if raftCancel != nil {
-		raftCancel()
-	}
-
-	// Close all connections
+	// Close all connections, which also ends the readers blocked on them.
 	connMutex.Lock()
 	for nodeID, managedConn := range connections {
 		managedConn.Conn.Close()
@@ -722,10 +1220,43 @@ func pgraft_go_stop() C.int {
 	}
 	connMutex.Unlock()
 
-	atomic.StoreInt32(&running, 0)
-	logInfo("INFO - Stopped successfully")
+	done := make(chan struct{})
+	go func() {
+		raftGoroutines.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(stopTimeout):
+		logWarning("raft goroutines did not stop within %v", stopTimeout)
+	}
 
+	raftNode.Stop()
+
+	if err := raftStorage.Close(); err != nil {
+		logError("failed to close persistent storage: %v", err)
+	}
+
+	logInfo("raft stopped")
 	return 0
+}
+
+// stopTimeout bounds how long pgraft_go_stop waits for the goroutines.
+const stopTimeout = 3 * time.Second
+
+// raftGoroutines tracks the long-running goroutines started by
+// pgraft_go_start, so that pgraft_go_stop can wait for them.
+var raftGoroutines sync.WaitGroup
+
+// stopped is set once pgraft_go_stop has run.
+var stopped int32
+
+func runGoroutine(f func()) {
+	raftGoroutines.Add(1)
+	go func() {
+		defer raftGoroutines.Done()
+		f()
+	}()
 }
 
 //export pgraft_go_get_node_id
@@ -736,69 +1267,86 @@ func pgraft_go_get_node_id() C.int64_t {
 
 //export pgraft_go_get_nodes
 func pgraft_go_get_nodes() *C.char {
-	// Read from initialClusterMembers which contains ALL nodes from initial_cluster config
-	// This works on both leader and followers, unlike clusterState.Nodes which only
-	// contains active nodes visible to the current node
+	// Report the members of the configuration raft currently holds, which
+	// includes members added and excludes members removed since startup.
+	// Until raft has applied a configuration, fall back to initial_cluster.
 	initialClusterMutex.RLock()
-	defer initialClusterMutex.RUnlock()
+	initial := append([]clusterMember(nil), initialClusterMembers...)
+	initialClusterMutex.RUnlock()
 
-	if initialClusterMembers == nil || len(initialClusterMembers) == 0 {
-		logInfo("pgraft_go_get_nodes called but initialClusterMembers is empty")
+	ids := sortedMembers(getConfState())
+	if len(ids) == 0 {
+		for i := range initial {
+			ids = append(ids, uint64(i+1))
+		}
+	}
+	if len(ids) == 0 {
 		return C.CString("[]")
 	}
 
-	logInfo("pgraft_go_get_nodes called - initialClusterMembers size: %d", len(initialClusterMembers))
-
-	// Get raft status to check which nodes are active/reachable
-	raftMutex.RLock()
+	// Work out which nodes are active.  A node missing from activeNodes is one
+	// this node has no way of observing, and is reported as unknown (null).
 	var activeNodes map[uint64]bool
 	var isLeader bool
-	if raftNode != nil {
-		status := raftNode.Status()
+	if node, ok := liveNode(); ok {
+		status := node.Status()
 		activeNodes = make(map[uint64]bool)
 		isLeader = (status.RaftState == raft.StateLeader)
 
+		now := time.Now()
 		if isLeader {
-			// Leader tracks active nodes via Progress map
+			// Every follower answers the leader's heartbeats, so a follower
+			// is active if a message has arrived from it within the last
+			// election timeout.  The leader itself is always active.
 			for id := range status.Progress {
-				activeNodes[id] = true
+				activeNodes[id] = id == status.ID || peerHeardRecently(id, now)
 			}
 		} else {
-			// Followers: can't use Progress (only leaders track that)
-			// Instead, mark nodes as active based on whether we've seen them recently
-			// For simplicity, mark the leader and self as active, others unknown
-			if status.Lead != 0 {
-				activeNodes[status.Lead] = true // Leader is definitely active
-				activeNodes[status.ID] = true   // Self is active
-				// Mark other nodes based on Config (members in current configuration)
-				for id := range status.Config.Voters[0] {
+			// A node that is not the leader exchanges messages only with
+			// the leader, apart from votes during an election.  It can
+			// therefore vouch for itself, for any peer it happens to have
+			// heard from within the last election timeout, and against a
+			// leader that has gone silent.  It knows nothing about the
+			// other members, with or without a leader, and must not guess.
+			activeNodes[status.ID] = true
+			for _, id := range ids {
+				if id == status.ID {
+					continue
+				}
+				if peerHeardRecently(id, now) {
 					activeNodes[id] = true
+				} else if id == status.Lead {
+					activeNodes[id] = false
 				}
 			}
 		}
 	}
-	raftMutex.RUnlock()
 
-	nodesList := make([]map[string]interface{}, 0, len(initialClusterMembers))
-	// Convert cluster members array to node list with IDs
-	// Array is already ordered - just iterate directly
-	for i, member := range initialClusterMembers {
-		nodeID := uint64(i + 1) // IDs start from 1
-
-		isActive := false
-		if activeNodes != nil {
-			isActive = activeNodes[nodeID]
-		}
-
-		logInfo("adding node to list: name=%s, id=%d, address=%s, active=%v", member.name, nodeID, member.addr, isActive)
-		nodeInfo := map[string]interface{}{
-			"id":      nodeID,
-			"name":    member.name,
-			"address": member.addr,
-			"active":  isActive,
-		}
-		nodesList = append(nodesList, nodeInfo)
+	// Keep the same field order as the previous JSON map encoding.
+	type memberJSON struct {
+		Active  *bool  `json:"active"`
+		Address string `json:"address"`
+		ID      uint64 `json:"id"`
+		Name    string `json:"name"`
 	}
+	nodesList := make([]memberJSON, len(ids))
+	nodesMutex.RLock()
+	for i, id := range ids {
+		// Members from initial_cluster have the name given there; members
+		// added later are known by ID and address only.
+		name := ""
+		if id >= 1 && id <= uint64(len(initial)) {
+			name = initial[id-1].name
+		}
+
+		nodesList[i] = memberJSON{Address: nodes[id], ID: id, Name: name}
+		// nil is marshalled as JSON null. A leader reports a member it
+		// cannot observe as inactive.
+		if active, known := activeNodes[id]; known || isLeader {
+			nodesList[i].Active = &active
+		}
+	}
+	nodesMutex.RUnlock()
 
 	jsonData, err := json.Marshal(nodesList)
 	if err != nil {
@@ -806,30 +1354,23 @@ func pgraft_go_get_nodes() *C.char {
 		return C.CString("{\"error\": \"failed to marshal nodes\"}")
 	}
 
-	logInfo("pgraft_go_get_nodes returning: %s", string(jsonData))
 	return C.CString(string(jsonData))
 }
 
+// cleanup_pgraft is called by the C side as the background worker exits.
+//
 //export cleanup_pgraft
 func cleanup_pgraft() {
-	logInfo("INFO - Cleaning up pgraft resources")
-
-	if raftStorage != nil {
-		if err := raftStorage.Close(); err != nil {
-			logError("failed to close persistent storage: %v", err)
-		}
-	}
-
-	if raftNode != nil {
-		raftNode.Stop()
-	}
-
-	logInfo("INFO - Cleanup completed")
+	pgraft_go_stop()
 }
+
+// pgraftVersion must match PGRAFT_VERSION in pgraft.c; pgraft_go_check_version()
+// compares the two at load time and warns on a mismatch.
+const pgraftVersion = "2.0"
 
 //export pgraft_go_version
 func pgraft_go_version() *C.char {
-	return C.CString("1.0.0")
+	return C.CString(pgraftVersion)
 }
 
 //export pgraft_go_test
@@ -849,10 +1390,13 @@ var (
 )
 
 //export pgraft_go_init_config
-func pgraft_go_init_config(config *C.struct_pgraft_go_config) C.int {
+func pgraft_go_init_config(config *C.struct_pgraft_go_config) (rc C.int) {
+	// A panic must not cross into C, and it must not be reported as
+	// success either: the caller would carry on with no raft node.
 	defer func() {
 		if r := recover(); r != nil {
 			logError("panic in pgraft_go_init_config: %v", r)
+			rc = -1
 		}
 	}()
 
@@ -861,6 +1405,7 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) C.int {
 	address := C.GoString(config.address)
 	port := int(config.port)
 	clusterID := C.GoString(config.cluster_id)
+	listenHost := C.GoString(config.listen_peer_host)
 	dataDir := C.GoString(config.data_dir)
 	nodeName := C.GoString(config.name)
 	electionTimeout := int(config.election_timeout)
@@ -922,6 +1467,40 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) C.int {
 	logInfo("using etcd-style configuration: election_timeout=%dms, heartbeat_interval=%dms, snapshot_interval=%d, data_dir=%s",
 		electionTimeout, heartbeatInterval, snapshotInterval, dataDir)
 
+	// snapshot_interval is the number of applied entries between snapshots.
+	// It was previously read from the config and then never used, so the log
+	// was never compacted at all.
+	if snapshotInterval > 0 {
+		snapshotThreshold = uint64(snapshotInterval)
+	} else {
+		snapshotThreshold = defaultSnapshotThreshold
+		logWarning("pgraft.snapshot_count not set, using default snapshot interval of %d entries",
+			snapshotThreshold)
+	}
+
+	// Peers authenticate each other with a key derived from the cluster
+	// token, so there has to be one.
+	if clusterID == "" {
+		logError("pgraft.initial_cluster_token must be set: it authenticates the peers")
+		return -1
+	}
+	peerAuthKey = derivePeerAuthKey(clusterID)
+	peerListenHost = listenHost
+
+	// The TLS settings are accepted but not implemented.  Say so rather than
+	// let anyone believe peer traffic is encrypted.
+	for _, setting := range []struct{ name, value string }{
+		{"pgraft.peer_cert_file", C.GoString(config.peer_cert_file)},
+		{"pgraft.peer_key_file", C.GoString(config.peer_key_file)},
+		{"pgraft.peer_trusted_ca_file", C.GoString(config.peer_trusted_ca_file)},
+	} {
+		if setting.value != "" {
+			logWarning("%s is set but TLS is not implemented: peer traffic is "+
+				"authenticated with pgraft.initial_cluster_token but not encrypted", setting.name)
+			break
+		}
+	}
+
 	logInfo("==== LOADED %d cluster members from parsed configuration ====", len(clusterMembers))
 
 	// Store initial cluster members globally so they're accessible from all nodes
@@ -951,9 +1530,9 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) C.int {
 
 	// NOTE: Storage creation moved after Raft ID determination
 
-	// Calculate ticks from millisecond values (etcd-style)
-	// Tick interval is 100ms, so we convert timeouts to ticks
-	tickIntervalMs := 100
+	// Calculate ticks from millisecond values (etcd-style); tickLoop ticks
+	// once every tickInterval.
+	tickIntervalMs := int(tickInterval / time.Millisecond)
 	electionTick := electionTimeout / tickIntervalMs
 	heartbeatTick := heartbeatInterval / tickIntervalMs
 
@@ -965,6 +1544,15 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) C.int {
 	if heartbeatTick < 1 {
 		heartbeatTick = 1
 		logInfo("WARNING - heartbeat_interval too small, using minimum 1 tick (100ms)")
+	}
+
+	// raft panics on a configuration it does not accept.  Check what we can
+	// up front so the operator gets an error that names the setting.
+	if electionTick <= heartbeatTick {
+		logError("pgraft.heartbeat_interval (%d ms, %d ticks) must be less than "+
+			"pgraft.election_timeout (%d ms, %d ticks); raft cannot start",
+			heartbeatInterval, heartbeatTick, electionTimeout, electionTick)
+		return -1
 	}
 
 	logInfo("raft timing: electiontick=%d, heartbeatTick=%d (tick interval=%dms)",
@@ -1031,38 +1619,165 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) C.int {
 	raftStorage = persistentStorage
 	logInfo("Persistent storage initialized at %s with Raft ID %d", dataDir, thisNodeRaftID)
 
+	// Check if this is a restart by looking at persistent state
+	hardState, confState, err := raftStorage.InitialState()
+	isRestart := err == nil && (!raft.IsEmptyHardState(hardState) || len(confState.Voters) > 0)
+
+	// Seed the tracked configuration from whatever storage recovered.
+	setConfState(confState)
+
+	// Member addresses saved by earlier configuration changes take precedence
+	// over initial_cluster: they include members added since, and leave out
+	// members removed since.
+	saved, err := loadMembers()
+	if err != nil {
+		logError("cannot read the saved member addresses: %v", err)
+		return -1
+	}
+	if saved != nil {
+		nodesMutex.Lock()
+		self, haveSelf := nodes[thisNodeRaftID]
+		nodes = saved
+		if _, ok := nodes[thisNodeRaftID]; !ok && haveSelf {
+			nodes[thisNodeRaftID] = self
+		}
+		nodesMutex.Unlock()
+		logInfo("loaded %d saved member addresses", len(saved))
+	}
+
+	// Determine where the state machine already is, so raft does not redeliver
+	// entries we have already applied.
+	//
+	// Leaving Applied at 0 (as this used to) makes raft redeliver EVERY
+	// committed entry in the log on every restart, re-running the whole
+	// history against the local state machine. The applied index recorded by
+	// the C layer is the authority for how far we actually got.
+	startApplied := recoverAppliedIndex()
+
+	// If storage holds a snapshot newer than the key/value store - its
+	// kv_store.dat was lost, or is older than a snapshot received from the
+	// leader - restore the store from the snapshot before anything is
+	// replayed.  The restore goes into the apply queue ahead of every entry
+	// raft is about to hand out, so the worker carries it out first, and the
+	// node resumes at the snapshot's index.
+	snap, err := raftStorage.Snapshot()
+	if err != nil {
+		logError("cannot read the raft snapshot: %v", err)
+		return -1
+	}
+	if !raft.IsEmptySnap(snap) {
+		snapshotLastIndex = snap.Metadata.Index
+		if snap.Metadata.Index > startApplied {
+			if len(snap.Data) == 0 {
+				logWarning("the raft snapshot at index %d carries no state machine data "+
+					"(it was written by an older release), so the key/value store, at "+
+					"index %d, cannot be restored from it", snap.Metadata.Index, startApplied)
+			} else if !queueSnapshotRestore(snap, false) {
+				logError("cannot queue the restore of the raft snapshot at index %d",
+					snap.Metadata.Index)
+				return -1
+			} else {
+				logInfo("restoring the key/value store, at index %d, from the raft "+
+					"snapshot at index %d", startApplied, snap.Metadata.Index)
+				startApplied = snap.Metadata.Index
+			}
+		}
+	}
+
+	if startApplied > hardState.Commit {
+		// Never claim to have applied more than is committed: raft panics
+		// if Applied is beyond its commit index.
+		startApplied = hardState.Commit
+	}
+
+	// Critical exception: skipping replay is only safe once the configuration
+	// can be recovered from somewhere other than the log itself.
+	//
+	// With no snapshot, the voter set exists ONLY as the bootstrap ConfChange
+	// entries near the head of the log, and raft rebuilds it by redelivering
+	// them. Setting Applied past those entries would leave this node with an
+	// empty configuration, unable to vote or be counted - so in that case
+	// replay from the beginning, exactly as before.
+	if len(confState.Voters) == 0 && startApplied > 0 {
+		logInfo("no snapshot to recover the configuration from; replaying the log "+
+			"from the start instead of resuming at applied index %d", startApplied)
+		startApplied = 0
+	}
+
+	// raft also panics if Applied is below the start of the log it holds:
+	// the entries in between are gone from the log, so they can neither be
+	// skipped nor redelivered.  That means the local state machine is
+	// missing entries that this node can no longer recover by itself.
+	if startApplied > 0 {
+		firstIndex, err := raftStorage.FirstIndex()
+		if err != nil {
+			logError("cannot read the first raft log index: %v", err)
+			return -1
+		}
+		if startApplied < firstIndex-1 {
+			logError("the local state machine has applied up to index %d, but the "+
+				"raft log only goes back to index %d; the entries in between are "+
+				"no longer available, so this node cannot be restarted from its "+
+				"own state", startApplied, firstIndex)
+			return -1
+		}
+	}
+
+	atomic.StoreUint64(&appliedIndex, startApplied)
+	logInfo("state machine resuming at applied index %d (commit=%d)", startApplied, hardState.Commit)
+
 	// NOW create the Raft configuration with the correct ID and storage
 	raftConfig = &raft.Config{
 		ID:              thisNodeRaftID,
 		ElectionTick:    electionTick,
 		HeartbeatTick:   heartbeatTick,
 		Storage:         raftStorage,
+		Applied:         startApplied,
 		MaxInflightMsgs: 256,
 		MaxSizePerMsg:   1024 * 1024, // 1MB
 		PreVote:         true,        // Enable PreVote for better elections (etcd best practice)
+		// A leader that cannot hear from a majority within an election
+		// timeout steps down, so an isolated leader stops reporting itself
+		// as leader instead of doing so indefinitely.
+		CheckQuorum: true,
 	}
-	logInfo("Raft configuration created with ID=%d", thisNodeRaftID)
+	peerActivityWindow = time.Duration(electionTick*tickIntervalMs) * time.Millisecond
+	logInfo("Raft configuration created with ID=%d, Applied=%d", thisNodeRaftID, startApplied)
 
-	// Check if this is a restart by looking at persistent state
-	hardState, confState, err := raftStorage.InitialState()
-	isRestart := err == nil && (!raft.IsEmptyHardState(hardState) || len(confState.Voters) > 0)
+	// With pgraft.initial_cluster_state = 'existing' this node is joining a
+	// cluster that is already running.  It must not bootstrap a cluster of
+	// its own: it starts with empty state and no configuration, and waits
+	// for the leader, where pgraft.add_node() has been run for it, to send
+	// it the log (or a snapshot) with the configuration in it.
+	joining := !isRestart && config.initial_cluster_state == 0
 
+	// A new cluster is bootstrapped with one configuration change per member
+	// of initial_cluster, in ID order so every member builds the same log,
+	// and each carrying the member's address like any later change does.
 	var peers []raft.Peer
-	if isRestart {
-		// This is a restart - use RestartNode with existing state
-		logInfo("node %d restarting from persistent state (term=%d, commit=%d)",
-			thisNodeRaftID, hardState.Term, hardState.Commit)
-		raftNode = raft.RestartNode(raftConfig)
-		logInfo("node %d ('%s') restarted as follower, will rejoin cluster", thisNodeRaftID, nodeName)
-	} else {
-		// This is a new node - create peers from all cluster members
-		for peerID := range nodes {
-			peers = append(peers, raft.Peer{ID: peerID})
+	if !isRestart && !joining {
+		for i, member := range clusterMembers {
+			peers = append(peers, raft.Peer{ID: uint64(i + 1), Context: []byte(member.addr)})
 		}
+	}
 
-		logInfo("node %d ('%s') starting with %d peers from initial_cluster", thisNodeRaftID, nodeName, len(peers))
-		raftNode = raft.StartNode(raftConfig, peers)
-		logInfo("node %d initialized with %d cluster members", thisNodeRaftID, len(clusterMembers))
+	node, err := startRaftNode(raftConfig, isRestart || joining, peers)
+	if err != nil {
+		logError("cannot start raft node %d: %v", thisNodeRaftID, err)
+		return -1
+	}
+	raftNode = node
+	switch {
+	case isRestart:
+		logInfo("node %d ('%s') restarted from persistent state (term=%d, commit=%d)",
+			thisNodeRaftID, nodeName, hardState.Term, hardState.Commit)
+	case joining:
+		logInfo("node %d ('%s') is joining an existing cluster; it takes part once "+
+			"pgraft.add_node(%d, ...) has been run on the leader",
+			thisNodeRaftID, nodeName, thisNodeRaftID)
+	default:
+		logInfo("node %d ('%s') bootstrapped a new cluster with %d members from initial_cluster",
+			thisNodeRaftID, nodeName, len(peers))
 	}
 
 	// Verify raftNode was created successfully
@@ -1077,16 +1792,10 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) C.int {
 
 	logInfo("Bootstrap node %d created with %d initial peers", nodeID, len(peers))
 
-	// Initialize applied and committed indices
-	appliedIndex = 0
-	committedIndex = 0
+	// appliedIndex was set above from recovered state; do not zero it here.
+	atomic.StoreUint64(&committedIndex, hardState.Commit)
 
 	logInfo("INFO - Raft node initialized, goroutines will be started separately via pgraft_go_start()")
-
-	// Note: Campaign will be triggered automatically based on cluster size and initial_cluster_state
-	if !isRestart {
-		logInfo("INFO - New cluster node initialized with %d peers from initial_cluster", len(peers))
-	}
 
 	atomic.StoreInt32(&initialized, 1)
 	logInfo("Node %d initialized successfully with etcd-style configuration (cluster: %s)", nodeID, clusterID)
@@ -1094,315 +1803,154 @@ func pgraft_go_init_config(config *C.struct_pgraft_go_config) C.int {
 	return 0
 }
 
-// Helper function to establish initial connections to all peers
-// This should be called AFTER pgraft_go_start() from the background worker
-//
-//export pgraft_go_connect_to_peers
-func pgraft_go_connect_to_peers() C.int {
-	logInfo("Establishing initial connections to all cluster peers...")
-
-	nodesMutex.RLock()
-	allNodes := make(map[uint64]string)
-	for id, addr := range nodes {
-		allNodes[id] = addr
-	}
-	myRaftID := raftConfig.ID
-	nodesMutex.RUnlock()
-
-	// Connect to all peers (except self)
-	connectedCount := 0
-	for nodeID, nodeAddr := range allNodes {
-		if nodeID == myRaftID {
-			continue // Skip self
-		}
-
-		logInfo("Initiating connection to peer node %d at %s", nodeID, nodeAddr)
-		go func(id uint64, addr string) {
-			// Try to connect with retries
-			for attempt := 1; attempt <= 3; attempt++ {
-				if err := connectToPeer(id, addr); err != nil {
-					logWarning("Failed to connect to peer %d (attempt %d/3): %v", id, attempt, err)
-					if attempt < 3 {
-						time.Sleep(time.Duration(attempt) * 500 * time.Millisecond)
-					}
-				} else {
-					logInfo("Successfully established initial connection to peer %d at %s", id, addr)
-					return
-				}
-			}
-			logWarning("Could not establish initial connection to peer %d after 3 attempts", id)
-		}(nodeID, nodeAddr)
-		connectedCount++
-	}
-
-	logInfo("Initial peer connection attempts initiated for %d peers", connectedCount)
-	return 0
-}
-
-//export pgraft_go_init
-func pgraft_go_init(nodeID C.int, address *C.char, port C.int) C.int {
+// startRaftNode starts or restarts the raft node.  raft reports a
+// configuration it cannot use by panicking; turn that into an error so that
+// initialization fails instead of carrying on without a node.
+func startRaftNode(cfg *raft.Config, restart bool, peers []raft.Peer) (node raft.Node, err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			logError("panic in pgraft_go_init: %v", r)
+			node = nil
+			err = fmt.Errorf("raft rejected the configuration: %v", r)
 		}
 	}()
 
-	logInfo("Legacy pgraft_go_init called for node %d at %s:%d", nodeID, C.GoString(address), int(port))
-	logInfo("WARNING - Using legacy init function. Consider migrating to pgraft_go_init_config for etcd-style configuration")
-
-	raftMutex.Lock()
-	defer raftMutex.Unlock()
-
-	if atomic.LoadInt32(&initialized) == 1 {
-		logInfo("WARNING - Node already initialized, skipping")
-		return 0 // Already initialized
+	if restart {
+		return raft.RestartNode(cfg), nil
 	}
+	return raft.StartNode(cfg, peers), nil
+}
 
-	// Create data directory for persistent storage
-	dataDir := fmt.Sprintf("/tmp/pgraft_node_%d", nodeID)
-
-	persistentStorage, err := NewPersistentStorage(uint64(nodeID), dataDir)
-	if err != nil {
-		logError("failed to create persistent storage for node %d: %v", nodeID, err)
-		return -1
+// Helper function to establish initial connections to all peers
+// This should be called AFTER pgraft_go_start() from the background worker
+//
+// Only the peers this node is responsible for dialing (those with a higher
+// ID) are dialed; the others dial this node.  The connection monitor keeps
+// retrying any that cannot be reached yet.
+//
+//export pgraft_go_connect_to_peers
+func pgraft_go_connect_to_peers() C.int {
+	for id, addr := range peersToDial() {
+		go func(id uint64, addr string) {
+			if err := connectToPeer(id, addr); err != nil {
+				debugLog("cannot connect to node %d at %s yet: %v", id, addr, err)
+			}
+		}(id, addr)
 	}
-	raftStorage = persistentStorage
-	logInfo("Persistent storage initialized at %s", dataDir)
-
-	raftConfig = &raft.Config{
-		ID:              uint64(nodeID),
-		ElectionTick:    10, // 10 ticks * 100ms = 1 second election timeout
-		HeartbeatTick:   1,  // 1 tick * 100ms = 100ms heartbeat interval
-		Storage:         raftStorage,
-		MaxInflightMsgs: 256,
-		MaxSizePerMsg:   1024 * 1024, // 1MB
-		PreVote:         true,        // Enable PreVote for better elections
-	}
-	logInfo("DEBUG - Raft configuration created")
-	logInfo("Go library version: %s", C.GoString(pgraft_go_version()))
-
-	messageChan = make(chan raftpb.Message, 4096)
-	stopChan = make(chan struct{})
-	reconnectChan = make(chan uint64, 256) // Buffered channel for reconnect requests
-	connections = make(map[uint64]*ManagedConnection)
-	// connMutex is a global RWMutex, no need to re-initialize here
-	logInfo("DEBUG - Communication channels initialized")
-
-	nodesMutex.Lock()
-	if nodes == nil {
-		nodes = make(map[uint64]string)
-	}
-	nodes[uint64(nodeID)] = fmt.Sprintf("%s:%d", C.GoString(address), int(port))
-	nodesMutex.Unlock()
-	logInfo("Self node registered: %d -> %s", nodeID, nodes[uint64(nodeID)])
-
-	// Check if this is a restart by looking at persistent state
-	hardState, confState, err := raftStorage.InitialState()
-	isRestart := err == nil && (!raft.IsEmptyHardState(hardState) || len(confState.Voters) > 0)
-
-	var peers []raft.Peer
-	if isRestart {
-		// This is a restart - use RestartNode with existing state
-		logInfo("node %d restarting from persistent state (term=%d, commit=%d)",
-			nodeID, hardState.Term, hardState.Commit)
-		raftNode = raft.RestartNode(raftConfig)
-		logInfo("Node %d restarted as follower, will rejoin cluster", nodeID)
-	} else {
-		// This is a new node - start as single-node cluster
-		peers = []raft.Peer{{ID: uint64(nodeID)}}
-		logInfo("Node %d starting as new single-node cluster, peers will be added via cluster management", nodeID)
-		raftNode = raft.StartNode(raftConfig, peers)
-		logInfo("Node %d initialized as new node, waiting for cluster management to add peers", nodeID)
-	}
-
-	// Verify raftNode was created successfully
-	if raftNode == nil {
-		logError("Failed to create Raft node for node %d", nodeID)
-		return -1
-	}
-
-	// Initialize context before using it
-	raftCtx, raftCancel = context.WithCancel(context.Background())
-	logInfo("DEBUG - Context initialized")
-
-	logInfo("Bootstrap node %d created with %d initial peers", nodeID, len(peers))
-
-	// Note: ConfChange will be handled by background processing after start
-	logInfo("INFO - Initial configuration will be handled by background processing")
-
-	logInfo("INFO - Raft node initialized, goroutines will be started separately")
-
-	// Initialize applied and committed indices
-	appliedIndex = 0
-	committedIndex = 0
-
-	// Note: Goroutines will be started separately via pgraft_go_start to avoid
-	// multithreading during PostgreSQL startup
-	logInfo("INFO - Raft node initialized, goroutines will be started separately")
-
-	// Ticker will be started separately via pgraft_go_start
-	logInfo("DEBUG - Ticker initialization deferred")
-	logInfo("INFO - Raft initialization complete, ready to start goroutines")
-
-	logInfo("DEBUG - All Raft processing goroutines started successfully")
-
-	// Initialize metrics
-	atomic.StoreInt64(&messagesProcessed, 0)
-	atomic.StoreInt64(&logEntriesCommitted, 0)
-	atomic.StoreInt64(&heartbeatsSent, 0)
-	atomic.StoreInt64(&electionsTriggered, 0)
-	atomic.StoreInt64(&errorCount, 0)
-
-	startupTime = time.Now()
-	healthStatus = "initializing"
-
-	atomic.StoreInt32(&initialized, 1)
-	logInfo("Initialization completed successfully for node %d at %s:%d", nodeID, C.GoString(address), int(port))
-
-	logInfo("INFO - Returning success from initialization")
 	return 0
 }
 
 //export pgraft_go_start_background
 func pgraft_go_start_background() C.int {
-	debugLog("start_background: starting Raft background processing")
-
-	raftMutex.Lock()
-	defer raftMutex.Unlock()
-
-	// Start the background processing loop
-	go processRaftReady()
-	debugLog("start_background: background processing started")
-
-	// Start the ticker for Raft operations
-	raftTicker = time.NewTicker(100 * time.Millisecond)
-	go processRaftTicker()
-	debugLog("start_background: Raft ticker started")
-
-	debugLog("start_background: all background processing started")
+	// Intentionally a no-op.
+	//
+	// etcd/raft requires EXACTLY ONE consumer of raftNode.Ready() that
+	// persists -> sends -> applies -> Advance() in order, and a single tick
+	// source. That single consumer is raftProcessingLoop()/processReady()
+	// and the single tick source is tickLoop(), both started by
+	// pgraft_go_start.
+	//
+	// This function used to additionally launch processRaftReady() (a second
+	// Ready consumer) and processRaftTicker() (a second ticker), which raced
+	// the primary loop for Ready structs and doubled the logical clock. Those
+	// goroutines are no longer started; the function is retained only so the
+	// existing C call site remains valid.
+	debugLog("start_background: no-op (single Ready consumer + single tick source)")
 	return 0
 }
 
 //export pgraft_go_add_peer
-func pgraft_go_add_peer(nodeID C.int, address *C.char, port C.int) C.int {
+func pgraft_go_add_peer(nodeID C.int, address *C.char, port C.int) (rc C.int) {
 	defer func() {
 		if r := recover(); r != nil {
 			logError("panic in pgraft_go_add_peer: %v", r)
+			rc = -1
 		}
 	}()
 
-	logInfo("pgraft_go_add_peer called with nodeID=%d, address=%s, port=%d", nodeID, C.GoString(address), int(port))
-
-	raftMutex.Lock()
-	defer raftMutex.Unlock()
-
-	// C side handles state checking via shared memory
-	// Just add the peer and return success
-	logInfo("adding peer node %d at %s:%d", nodeID, C.GoString(address), int(port))
-
-	// Add to our node map with proper mutex protection
+	id := uint64(nodeID)
 	nodeAddr := fmt.Sprintf("%s:%d", C.GoString(address), int(port))
-	nodesMutex.Lock()
-	// Always ensure the map is initialized
-	if nodes == nil {
-		nodes = make(map[uint64]string)
-		logInfo("Initialized nodes map in pgraft_go_add_peer")
+
+	node, ok := liveNode()
+	if !ok {
+		logError("cannot add node %d: raft is not running", id)
+		return proposeNotRunning
 	}
-	nodes[uint64(nodeID)] = nodeAddr
+
+	// Adding a node that is already a member is not an error, so that a
+	// caller that retries after a timeout sees the change it asked for.
+	if isMember(node.Status().Config, id) {
+		logInfo("node %d is already a member", id)
+		return 0
+	}
+
+	// Remember the address now so that this node can reach the new member as
+	// soon as the change is applied.
+	nodesMutex.Lock()
+	nodes[id] = nodeAddr
 	nodesMutex.Unlock()
-	logInfo("added node to map: %d -> %s", nodeID, nodeAddr)
 
-	// Add peer to Raft cluster configuration
-	if raftNode != nil {
-		logInfo("adding peer to Raft cluster configuration")
+	cc := raftpb.ConfChange{
+		Type:    raftpb.ConfChangeAddNode,
+		NodeID:  id,
+		Context: []byte(nodeAddr),
+	}
+	if err := proposeConfChangeAndWait(node, cc); err != nil {
+		logError("cannot add node %d at %s: %v", id, nodeAddr, err)
+		return proposeErrorCode(err)
+	}
 
-		// Create a configuration change proposal
-		cc := raftpb.ConfChange{
-			Type:    raftpb.ConfChangeAddNode,
-			NodeID:  uint64(nodeID),
-			Context: []byte(nodeAddr),
-		}
-
-		// Propose the configuration change with proper sequencing
-		logInfo("proposing configuration change for node %d", nodeID)
-
-		// Use a longer timeout for configuration changes
-		ctx, cancel := context.WithTimeout(raftCtx, 30*time.Second)
-		defer cancel()
-
-		// Retry configuration change up to 3 times
-		var err error
-		for retry := 0; retry < 3; retry++ {
-			if retry > 0 {
-				logInfo("Retrying configuration change for node %d (attempt %d)", nodeID, retry+1)
-				time.Sleep(time.Duration(retry) * time.Second) // Exponential backoff
-			}
-
-			err = raftNode.ProposeConfChange(ctx, cc)
-			if err == nil {
-				logInfo("configuration change proposed successfully for node %d", nodeID)
-				break
-			}
-			logInfo("ERROR proposing configuration change (attempt %d): %v", retry+1, err)
-		}
-
-		if err != nil {
-			logInfo("CRITICAL ERROR - Failed to propose configuration change for node %d after 3 attempts", nodeID)
-			return -1
-		}
-
-		// Establish TCP connection to the peer
+	if shouldDial(id) {
 		go func() {
-			logInfo("establishing TCP connection to node %d at %s", nodeID, nodeAddr)
-			if err := connectToPeer(uint64(nodeID), nodeAddr); err != nil {
-				logWarning("Failed to connect to peer %d at %s: %v", nodeID, nodeAddr, err)
-			} else {
-				logInfo("successfully connected to peer %d at %s", nodeID, nodeAddr)
+			if err := connectToPeer(id, nodeAddr); err != nil {
+				debugLog("cannot connect to new member %d at %s yet: %v", id, nodeAddr, err)
 			}
 		}()
-
-		// Let ticks drive elections naturally - no forced campaign
-	} else {
-		logInfo("WARNING - Raft node is nil, cannot add peer to configuration")
 	}
 
-	logInfo("added peer node %d at %s (configuration change applied)", nodeID, nodeAddr)
-
+	logInfo("added node %d at %s", id, nodeAddr)
 	return 0
 }
 
 //export pgraft_go_remove_peer
-func pgraft_go_remove_peer(nodeID C.int) C.int {
-	raftMutex.Lock()
-	defer raftMutex.Unlock()
+func pgraft_go_remove_peer(nodeID C.int) (rc C.int) {
+	// A panic here would propagate out through cgo and take down the
+	// PostgreSQL background worker process, so recover like the other
+	// exported entry points do, and report it as a failure.
+	defer func() {
+		if r := recover(); r != nil {
+			logError("panic in pgraft_go_remove_peer: %v", r)
+			rc = -1
+		}
+	}()
 
-	if atomic.LoadInt32(&running) == 0 {
-		return -1 // Not running
+	id := uint64(nodeID)
+
+	node, ok := liveNode()
+	if !ok {
+		logError("cannot remove node %d: raft is not running", id)
+		return proposeNotRunning
 	}
 
-	// Close connection
-	connMutex.Lock()
-	if conn, exists := connections[uint64(nodeID)]; exists {
-		conn.Conn.Close()
-		delete(connections, uint64(nodeID))
+	// Removing a node that is not a member is not an error either.
+	if !isMember(node.Status().Config, id) {
+		logInfo("node %d is not a member", id)
+		return 0
 	}
-	connMutex.Unlock()
 
-	// Remove from our node map with proper mutex protection
-	nodesMutex.Lock()
-	delete(nodes, uint64(nodeID))
-	nodesMutex.Unlock()
-
-	// Propose configuration change
 	cc := raftpb.ConfChange{
 		Type:   raftpb.ConfChangeRemoveNode,
-		NodeID: uint64(nodeID),
+		NodeID: id,
+	}
+	// The transport is left alone here.  The node being removed may well be
+	// needed for the quorum that commits its own removal, so its connection
+	// and address are dropped from the apply path once the change has been
+	// applied, on every node alike.
+	if err := proposeConfChangeAndWait(node, cc); err != nil {
+		logError("cannot remove node %d: %v", id, err)
+		return proposeErrorCode(err)
 	}
 
-	raftNode.ProposeConfChange(raftCtx, cc)
-
-	logInfo("removed peer node %d", nodeID)
-
+	logInfo("removed node %d", id)
 	return 0
 }
 
@@ -1430,14 +1978,15 @@ func pgraft_go_get_state() *C.char {
 }
 
 //export pgraft_go_get_leader
-func pgraft_go_get_leader() C.int64_t {
+func pgraft_go_get_leader() (rc C.int64_t) {
 	defer func() {
 		if r := recover(); r != nil {
 			logError("panic in pgraft_go_get_leader: %v", r)
+			rc = -1
 		}
 	}()
 
-	logInfo("pgraft_go_get_leader called")
+	debugLog("pgraft_go_get_leader called")
 
 	raftMutex.RLock()
 	defer raftMutex.RUnlock()
@@ -1446,12 +1995,12 @@ func pgraft_go_get_leader() C.int64_t {
 	// The Go library is already loaded and initialized
 
 	if raftNode == nil {
-		logInfo("get_leader - raftNode is nil")
+		debugLog("get_leader - raftNode is nil")
 		return -1
 	}
 
 	status := raftNode.Status()
-	logInfo("get_leader - status.Lead=%d, status.RaftState=%d", status.Lead, status.RaftState)
+	debugLog("get_leader - status.Lead=%d, status.RaftState=%d", status.Lead, status.RaftState)
 
 	// Return the leader ID - if this node is the leader, return its ID, otherwise return status.Lead
 	if status.RaftState == raft.StateLeader {
@@ -1461,14 +2010,17 @@ func pgraft_go_get_leader() C.int64_t {
 }
 
 //export pgraft_go_get_term
-func pgraft_go_get_term() C.int32_t {
+// pgraft_go_get_term returns the current term, or -1 if raft is not
+// initialized.  It returns 64 bits: the term used to be cut down to 32.
+func pgraft_go_get_term() (rc C.int64_t) {
 	defer func() {
 		if r := recover(); r != nil {
 			logError("panic in pgraft_go_get_term: %v", r)
+			rc = -1
 		}
 	}()
 
-	logInfo("pgraft_go_get_term called")
+	debugLog("pgraft_go_get_term called")
 
 	raftMutex.RLock()
 	defer raftMutex.RUnlock()
@@ -1477,13 +2029,15 @@ func pgraft_go_get_term() C.int32_t {
 	// The Go library is already loaded and initialized
 
 	if raftNode == nil {
-		logInfo("get_term - raftNode is nil")
+		debugLog("get_term - raftNode is nil")
 		return -1
 	}
 
 	status := raftNode.Status()
-	logInfo("get_term - returning term: %d", status.Term)
-	return C.int32_t(status.Term)
+	if status.Term > math.MaxInt64 {
+		return C.int64_t(math.MaxInt64)
+	}
+	return C.int64_t(status.Term)
 }
 
 //export pgraft_go_is_initialized
@@ -1495,31 +2049,32 @@ func pgraft_go_is_initialized() C.int {
 }
 
 //export pgraft_go_is_leader
-func pgraft_go_is_leader() C.int {
+func pgraft_go_is_leader() (rc C.int) {
 	defer func() {
 		if r := recover(); r != nil {
 			logError("panic in pgraft_go_is_leader: %v", r)
+			rc = -1
 		}
 	}()
 
-	logInfo("pgraft_go_is_leader called")
+	debugLog("pgraft_go_is_leader called")
 
 	raftMutex.RLock()
 	defer raftMutex.RUnlock()
 
 	if atomic.LoadInt32(&running) == 0 {
-		logInfo("is_leader - not running")
+		debugLog("is_leader - not running")
 		return -1 /* Not ready */
 	}
 
 	if raftNode == nil {
-		logInfo("is_leader - raftNode is nil")
+		debugLog("is_leader - raftNode is nil")
 		return -1 /* Not ready */
 	}
 
 	status := raftNode.Status()
 	isLeader := status.Lead == status.ID
-	logInfo("is_leader - status.ID=%d, status.Lead=%d, isLeader=%v", status.ID, status.Lead, isLeader)
+	debugLog("is_leader - status.ID=%d, status.Lead=%d, isLeader=%v", status.ID, status.Lead, isLeader)
 
 	if isLeader {
 		return 1
@@ -1527,135 +2082,32 @@ func pgraft_go_is_leader() C.int {
 	return 0
 }
 
+// pgraft_go_append_log proposes an entry and waits until it has been
+// committed and handed to the apply queue.  It returns 0 on success and a
+// negative code otherwise (see the propose* constants); the entry may still
+// be committed later after a timeout, as with any raft proposal whose outcome
+// is not known.
+//
 //export pgraft_go_append_log
 func pgraft_go_append_log(data *C.char, length C.int) C.int {
-	raftMutex.RLock()
-	defer raftMutex.RUnlock()
-
-	if atomic.LoadInt32(&running) == 0 {
-		return -1
+	node, ok := liveNode()
+	if !ok {
+		return proposeNotRunning
 	}
 
-	// Convert C data to Go byte slice
 	goData := C.GoBytes(unsafe.Pointer(data), length)
 
-	// Propose the data
-	raftNode.Propose(raftCtx, goData)
+	if err := checkProposalSize(len(goData)); err != nil {
+		logError("cannot append log entry: %v", err)
+		return proposeTooLarge
+	}
+
+	if err := proposeAndWait(node, goData); err != nil {
+		logError("log entry of %d bytes was not committed: %v", len(goData), err)
+		return proposeErrorCode(err)
+	}
 
 	atomic.AddInt64(&logEntriesCommitted, 1)
-
-	return 0
-}
-
-//export pgraft_go_get_stats
-func pgraft_go_get_stats() *C.char {
-	raftMutex.RLock()
-	defer raftMutex.RUnlock()
-
-	stats := map[string]interface{}{
-		"initialized":           atomic.LoadInt32(&initialized) == 1,
-		"running":               atomic.LoadInt32(&running) == 1,
-		"messages_processed":    atomic.LoadInt64(&messagesProcessed),
-		"log_entries_committed": atomic.LoadInt64(&logEntriesCommitted),
-		"heartbeats_sent":       atomic.LoadInt64(&heartbeatsSent),
-		"elections_triggered":   atomic.LoadInt64(&electionsTriggered),
-		"error_count":           atomic.LoadInt64(&errorCount),
-		"applied_index":         appliedIndex,
-		"committed_index":       committedIndex,
-		"uptime_seconds":        time.Since(startupTime).Seconds(),
-		"health_status":         healthStatus,
-		"connected_nodes":       len(connections),
-	}
-
-	jsonData, err := json.Marshal(stats)
-	if err != nil {
-		return C.CString("{\"error\": \"failed to marshal stats\"}")
-	}
-
-	return C.CString(string(jsonData))
-}
-
-//export pgraft_go_get_logs
-func pgraft_go_get_logs() *C.char {
-	raftMutex.RLock()
-	defer raftMutex.RUnlock()
-
-	if atomic.LoadInt32(&running) == 0 {
-		return C.CString("[]")
-	}
-
-	// Get logs from storage
-	firstIndex, _ := raftStorage.FirstIndex()
-	lastIndex, _ := raftStorage.LastIndex()
-
-	logs := make([]map[string]interface{}, 0)
-
-	for i := firstIndex; i <= lastIndex; i++ {
-		entries, err := raftStorage.Entries(i, i+1, 0)
-		if err != nil || len(entries) == 0 {
-			continue
-		}
-
-		entry := entries[0]
-		logEntry := map[string]interface{}{
-			"index":     entry.Index,
-			"term":      entry.Term,
-			"type":      entry.Type.String(),
-			"data":      string(entry.Data),
-			"committed": entry.Index <= committedIndex,
-		}
-
-		logs = append(logs, logEntry)
-	}
-
-	jsonData, err := json.Marshal(logs)
-	if err != nil {
-		return C.CString("{\"error\": \"failed to marshal logs\"}")
-	}
-
-	return C.CString(string(jsonData))
-}
-
-//export pgraft_go_commit_log
-func pgraft_go_commit_log(index C.long) C.int {
-	raftMutex.RLock()
-	defer raftMutex.RUnlock()
-
-	if atomic.LoadInt32(&running) == 0 {
-		return -1
-	}
-
-	// In etcd-io/raft, commits happen automatically
-	// This function is mainly for compatibility
-	committedIndex = uint64(index)
-
-	return 0
-}
-
-//export pgraft_go_step_message
-func pgraft_go_step_message(data *C.char, length C.int) C.int {
-	raftMutex.RLock()
-	defer raftMutex.RUnlock()
-
-	if atomic.LoadInt32(&running) == 0 {
-		return -1
-	}
-
-	// Convert C data to Go byte slice
-	goData := C.GoBytes(unsafe.Pointer(data), length)
-
-	// Parse as raftpb.Message
-	var msg raftpb.Message
-	if err := msg.Unmarshal(goData); err != nil {
-		logInfo("failed to unmarshal message: %v", err)
-		return -1
-	}
-
-	// Step the message
-	raftNode.Step(raftCtx, msg)
-
-	atomic.AddInt64(&messagesProcessed, 1)
-
 	return 0
 }
 
@@ -1664,8 +2116,12 @@ func pgraft_go_get_network_status() *C.char {
 	raftMutex.RLock()
 	defer raftMutex.RUnlock()
 
+	connMutex.RLock()
+	nodesConnected := len(connections)
+	connMutex.RUnlock()
+
 	networkStatus := map[string]interface{}{
-		"nodes_connected":    len(connections),
+		"nodes_connected":    nodesConnected,
 		"messages_processed": atomic.LoadInt64(&messagesProcessed),
 		"network_latency":    getNetworkLatency(),
 		"connection_status":  "active",
@@ -1684,63 +2140,57 @@ func pgraft_go_free_string(str *C.char) {
 	C.free(unsafe.Pointer(str))
 }
 
-// Main processing loop following etcd-io/raft patterns
-// pgraft_go_tick is called by the PostgreSQL background worker on each iteration
-// This is a non-blocking function that processes one tick of Raft work
+// pgraft_go_tick used to drive raft's logical clock from the background
+// worker's loop.  Ticks now come from tickLoop, a goroutine of their own, so
+// this is a no-op kept because the C side still calls it.  It returns 0 while
+// the internal ticker is running and -1 otherwise.
 //
 //export pgraft_go_tick
 func pgraft_go_tick() C.int {
 	if atomic.LoadInt32(&running) == 0 {
-		// Log periodically (not every call to avoid spam)
-		if tickCount%100 == 0 {
-			logInfo("tick() called but not running (tickCount=%d)", tickCount)
-		}
-		tickCount++
-		return -1 // Not running
+		return -1
 	}
-
-	if raftNode == nil {
-		if tickCount%100 == 0 {
-			logInfo("tick() called but raftNode is nil (tickCount=%d)", tickCount)
-		}
-		tickCount++
-		return -1 // Not initialized
-	}
-
-	// Perform one Raft tick
-	raftNode.Tick()
-
-	// Periodically log status for debugging (every 10 ticks = ~1 second)
-	tickCount++
-	if tickCount%10 == 0 {
-		status := raftNode.Status()
-		logInfo("raft status (tick #%d): state=%s, term=%d, lead=%d",
-			tickCount, status.RaftState.String(), status.Term, status.Lead)
-	}
-
-	// FIX #2: Immediate campaign for single-node clusters (after first tick)
-	if tickCount == 1 {
-		logInfo("First tick received! Checking if single-node...")
-		status := raftNode.Status()
-		isSingleNode := len(status.Config.Voters[0]) == 1
-		logInfo("Is single-node? %v (voters: %d)", isSingleNode, len(status.Config.Voters[0]))
-		if isSingleNode && status.RaftState != raft.StateLeader {
-			logInfo("Single-node cluster detected - calling Campaign() immediately")
-			raftNode.Campaign(raftCtx)
-		}
-	}
-
 	return 0
+}
+
+// tickLoop drives raft's logical clock, one Tick() every tickInterval.
+//
+// electionTick and heartbeatTick are computed from the configured timeouts on
+// the assumption that a tick happens every tickInterval.  Ticking from the
+// background worker's loop broke that assumption whenever the worker was busy
+// (a command, a startup delay): a leader that stops ticking stops sending
+// heartbeats and loses its leadership.  A goroutine of its own keeps ticking
+// whatever the worker is doing.
+func tickLoop(node raft.Node, ctx context.Context, stop <-chan struct{}) {
+	ticker := time.NewTicker(tickInterval)
+	defer ticker.Stop()
+
+	first := true
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-stop:
+			return
+		case <-ticker.C:
+			node.Tick()
+
+			// A single-member cluster has nobody to wait for, so campaign
+			// straight away instead of after an election timeout.
+			if first {
+				first = false
+				status := node.Status()
+				if len(status.Config.Voters[0]) == 1 && status.RaftState != raft.StateLeader {
+					logInfo("single-member cluster, campaigning immediately")
+					node.Campaign(ctx)
+				}
+			}
+		}
+	}
 }
 
 // Separate Ready processing loop (etcd/raft recommended pattern)
 func raftProcessingLoop() {
-	defer func() {
-		if raftDone != nil {
-			close(raftDone)
-		}
-	}()
-
 	logInfo("Ready processing loop started")
 
 	// Safety check
@@ -1760,135 +2210,200 @@ func raftProcessingLoop() {
 			logInfo("Ready processing loop stopping (stop signal)")
 			return
 		case rd := <-raftNode.Ready():
-			logInfo("DEBUG - Received Ready message from Raft node")
+			debugLog("DEBUG - Received Ready message from Raft node")
 			processReady(rd)
 		}
 	}
 }
 
-// Process Ready messages: persist, send, apply, advance
-func processReady(rd raft.Ready) {
-	// Safety: recover from any panics to prevent crashing the processing loop
-	defer func() {
-		if r := recover(); r != nil {
-			logError("panic in processReady: %v", r)
+// persistReady makes the snapshot, entries and HardState of a Ready durable,
+// with one write and one sync.  It can be called again for the same Ready
+// after a failure.
+func persistReady(rd raft.Ready) error {
+	if err := raftStorage.SaveReady(rd.Snapshot, rd.Entries, rd.HardState); err != nil {
+		return err
+	}
+	if !raft.IsEmptySnap(rd.Snapshot) {
+		logInfo("installed snapshot at index %d, term %d",
+			rd.Snapshot.Metadata.Index, rd.Snapshot.Metadata.Term)
+	}
+	return nil
+}
+
+// persistReadyUntilDurable calls persistReady until it succeeds, waiting
+// between attempts.  It returns false only if the node is shut down first.
+//
+// Nothing is sent, applied or advanced while it waits, so a node whose disk
+// has failed falls silent: a follower stops acknowledging, and a leader stops
+// sending heartbeats and steps down at its next quorum check.  Once the write
+// goes through the node carries on from where it was.
+func persistReadyUntilDurable(rd raft.Ready) bool {
+	const maxDelay = 5 * time.Second
+	delay := 100 * time.Millisecond
+
+	for {
+		err := persistReady(rd)
+		if err == nil {
+			return true
 		}
-	}()
+		logError("raft state is not durable, retrying in %v: %v", delay, err)
+
+		select {
+		case <-raftCtx.Done():
+			return false
+		case <-stopChan:
+			return false
+		case <-time.After(delay):
+		}
+
+		if delay *= 2; delay > maxDelay {
+			delay = maxDelay
+		}
+	}
+}
+
+// Process Ready messages: persist, send, apply, advance
+//
+// A panic in here is deliberately not recovered.  It used to be, and the
+// function then returned without calling Advance(), after which raft hands
+// out no further Ready: the node stayed up but never again sent, persisted or
+// applied anything.  A panic means raft or our storage is in a state we do
+// not understand, so the process has to go down and be restarted from its
+// durable state.
+func processReady(rd raft.Ready) {
 
 	// No mutex needed - only called from raftProcessingLoop goroutine
 
 	status := raftNode.Status()
-	logInfo("processing ready: messages=%d, entries=%d, committed=%d, hardstate=%v, snapshot=%v. current raft status: state=%s, term=%d, lead=%d",
+	debugLog("processing ready: messages=%d, entries=%d, committed=%d, hardstate=%v, snapshot=%v. current raft status: state=%s, term=%d, lead=%d",
 		len(rd.Messages), len(rd.Entries), len(rd.CommittedEntries), !raft.IsEmptyHardState(rd.HardState), !raft.IsEmptySnap(rd.Snapshot),
 		status.RaftState.String(), status.Term, status.Lead)
 
-	// CRITICAL: Persist entries BEFORE HardState to ensure consistency
-	// The HardState.Commit index must not reference entries that aren't persisted yet
-	if len(rd.Entries) > 0 {
-		logInfo("About to persist %d entries...", len(rd.Entries))
-		if raftStorage == nil {
-			logInfo("ERROR - raftStorage is nil, cannot append entries")
-			return
-		}
-		raftStorage.Append(rd.Entries)
-		logInfo("Persisted %d entries", len(rd.Entries))
+	if raftStorage == nil {
+		logInfo("ERROR - raftStorage is nil, cannot process Ready")
+		return
 	}
 
-	// Now persist HardState after entries are safely on disk
+	// etcd/raft persistence order (see etcd raftexample):
+	//   1. persist snapshot to storage (it compacts/replaces the log),
+	//   2. append new entries,
+	//   3. persist HardState,
+	//   4. send messages,
+	//   5. apply snapshot + committed entries to the state machine,
+	//   6. Advance().
+	// The snapshot MUST be persisted and applied before Advance(), otherwise
+	// raft is told the snapshot is durable while it is not, and appliedIndex
+	// can be clobbered by committed entries.
+
+	// Steps 1-3.  A persistence failure there means we must NOT continue to
+	// steps 4-6: sending messages or calling Advance() would tell the cluster
+	// (and raft itself) that state is durable when it is not.  Nor can we
+	// simply return: the node hands out no further Ready until Advance() has
+	// been called for this one, so the write has to be retried here.
+	if !persistReadyUntilDurable(rd) {
+		logInfo("stopping before raft state was durable, not advancing")
+		return
+	}
 	if !raft.IsEmptyHardState(rd.HardState) {
-		if raftStorage == nil {
-			logInfo("ERROR - raftStorage is nil, cannot persist HardState")
-			return
-		}
-		raftStorage.SetHardState(rd.HardState)
-		logInfo("Persisted HardState: term=%d, vote=%d, commit=%d", rd.HardState.Term, rd.HardState.Vote, rd.HardState.Commit)
+		// Maintain committedIndex from the authoritative commit index. This
+		// is done here because this is the single Ready consumer.
+		atomic.StoreUint64(&committedIndex, rd.HardState.Commit)
 	}
 
-	logInfo("About to send %d messages...", len(rd.Messages))
+	// 4. Send outgoing messages.
+	debugLog("About to send %d messages...", len(rd.Messages))
 	for _, msg := range rd.Messages {
-		sendMessage(msg)
+		deliverMessage(msg)
 	}
 	if len(rd.Messages) > 0 {
-		logInfo("Sent %d messages", len(rd.Messages))
-	} else {
-		logInfo("DEBUG - No messages in Ready batch")
+		debugLog("Sent %d messages", len(rd.Messages))
 	}
 
-	// Apply committed entries to the state machine
+	// 5a. Apply the snapshot to the state machine.  The restore is queued
+	//     ahead of this Ready's committed entries, which all come after the
+	//     snapshot, and behind every entry queued before; appliedIndex then
+	//     moves to the snapshot's index, so no entry it covers is queued
+	//     afterwards.
+	if !raft.IsEmptySnap(rd.Snapshot) {
+		if !queueSnapshotRestore(rd.Snapshot, true) {
+			logInfo("stopping with a snapshot not yet applied, not advancing")
+			return
+		}
+		atomic.StoreUint64(&appliedIndex, rd.Snapshot.Metadata.Index)
+		if rd.Snapshot.Metadata.Index > snapshotLastIndex {
+			snapshotLastIndex = rd.Snapshot.Metadata.Index
+		}
+		logInfo("Snapshot applied, appliedIndex updated to %d", rd.Snapshot.Metadata.Index)
+	}
+
+	// 5b. Apply committed entries to the state machine. applyEntry() owns the
+	//     appliedIndex update (atomically) for each entry type.
 	if len(rd.CommittedEntries) > 0 {
-		logInfo("Applying %d committed entries. Current applied index: %d", len(rd.CommittedEntries), appliedIndex)
+		debugLog("Applying %d committed entries. Current applied index: %d", len(rd.CommittedEntries), atomic.LoadUint64(&appliedIndex))
 		for _, entry := range rd.CommittedEntries {
-			logInfo("Committed entry %d: index=%d, term=%d, type=%s, data=%s", entry.Index, entry.Index, entry.Term, entry.Type.String(), string(entry.Data))
-			if entry.Index > appliedIndex { // Only apply if not already applied
-				applyEntry(entry)
-				appliedIndex = entry.Index // Update applied index
-				logInfo("Applied entry %d. New applied index: %d", entry.Index, appliedIndex)
-			} else {
-				logInfo("Skipping already applied entry: index=%d <= appliedIndex=%d", entry.Index, appliedIndex)
+			if entry.Index <= atomic.LoadUint64(&appliedIndex) {
+				continue // already applied
+			}
+			if !applyEntry(entry) {
+				// Shutting down while waiting for the apply queue.  Do
+				// not Advance(): raft must not believe the rest of this
+				// Ready was applied.
+				logInfo("stopping with committed entries not yet applied, not advancing")
+				return
 			}
 		}
-		logInfo("Applied %d committed entries", len(rd.CommittedEntries))
+		debugLog("Applied %d committed entries", len(rd.CommittedEntries))
 	}
 
-	// After all local processing, advance the Raft node.
-	logInfo("DEBUG - About to call raftNode.Advance()...")
+	// 6. After all local processing, advance the Raft node.
 	raftNode.Advance()
-	logInfo("raft node advanced. new raft status: state=%s, term=%d, lead=%d",
-		raftNode.Status().RaftState.String(), raftNode.Status().Term, raftNode.Status().Lead)
+
+	// 7. Snapshot and compact once enough entries have accumulated.
+	//
+	// Nothing used to call CreateSnapshot() or Compact() on the live path, so
+	// the log grew without bound - and because saveToDisk() rewrites the whole
+	// log as indented JSON on every append, that made each write progressively
+	// more expensive. Truncating behind the applied index keeps both the file
+	// and the per-write cost bounded.
+	maybeCompactLog()
 	status = raftNode.Status() // Get updated status after Advance
-	logInfo("post-advance raft status: state=%s, term=%d, lead=%d",
+	debugLog("post-advance raft status: state=%s, term=%d, lead=%d",
 		status.RaftState.String(), status.Term, status.Lead)
 
-	// Update clusterState.LeaderID and CurrentTerm based on the current Raft status
-	// If the current node is the leader, its ID is the LeaderID.
+	// Update clusterState.LeaderID and CurrentTerm based on the current Raft status.
+	clusterStateMu.Lock()
+	defer clusterStateMu.Unlock()
 	if status.RaftState == raft.StateLeader {
 		clusterState.LeaderID = status.ID
-		logInfo("Node %d is now the Leader. Updating clusterState.LeaderID to %d", status.ID, clusterState.LeaderID)
 	} else if status.Lead != 0 {
 		clusterState.LeaderID = status.Lead
-		logInfo("Leader identified as %d. Updating clusterState.LeaderID to %d", status.Lead, clusterState.LeaderID)
 	} else {
-		clusterState.LeaderID = 0 // No leader elected yet or unknown, default to 0 (invalid ID)
-		logInfo("INFO - No leader identified (status.Lead is 0 or node is not leader). Setting clusterState.LeaderID to 0")
+		clusterState.LeaderID = 0 // No leader elected yet or unknown
 	}
 	clusterState.CurrentTerm = status.Term
 	clusterState.State = status.RaftState.String()
-	logInfo("Shared memory updated: LeaderID=%d, CurrentTerm=%d, State=%s", clusterState.LeaderID, clusterState.CurrentTerm, clusterState.State)
+	debugLog("Shared memory updated: LeaderID=%d, CurrentTerm=%d, State=%s", clusterState.LeaderID, clusterState.CurrentTerm, clusterState.State)
 
-	// Update clusterState.Nodes based on raftNode.Status().Progress for active followers/learners
+	// Update clusterState.Nodes from Status().Progress. Reads of the shared
+	// 'nodes' map must be done under nodesMutex; add_peer/remove_peer and
+	// updateTransportMembership write it concurrently.
 	currentNodes := make(map[uint64]string)
-	for id, _ := range status.Progress { // Fixed: 'pr' declared and not used
+	nodesMutex.RLock()
+	for id := range status.Progress {
 		if addr, ok := nodes[id]; ok {
 			currentNodes[id] = addr
 		} else {
-			// If the node is in progress but not in our 'nodes' map, log a warning
-			logWarning("Node %d in Raft progress but not in local nodes map", id)
+			debugLog("Node %d in Raft progress but not in local nodes map", id)
 		}
 	}
-
-	// Also add self if not already present from progress (should always be present)
 	if _, ok := currentNodes[raftConfig.ID]; !ok {
 		if addr, ok := nodes[raftConfig.ID]; ok {
 			currentNodes[raftConfig.ID] = addr
 		}
 	}
+	nodesMutex.RUnlock()
 	clusterState.Nodes = currentNodes
-	logInfo("clusterState.Nodes updated. Current nodes: %v", clusterState.Nodes)
-
-	// If a snapshot exists, apply it and compact storage
-	if !raft.IsEmptySnap(rd.Snapshot) {
-		logInfo("Applying snapshot at index %d, term %d", rd.Snapshot.Metadata.Index, rd.Snapshot.Metadata.Term)
-		// Apply the snapshot to the state machine
-		// Note: MemoryStorage.ApplySnapshot only updates the internal state,
-		// it doesn't apply to the actual replicated state machine directly.
-		// The committed entries should handle state machine updates.
-		if err := raftStorage.ApplySnapshot(rd.Snapshot); err != nil {
-			logError("Failed to apply snapshot to storage: %v", err)
-		}
-		// After applying a snapshot, update appliedIndex and committedIndex
-		appliedIndex = rd.Snapshot.Metadata.Index
-		logInfo("Snapshot applied, appliedIndex updated to %d", appliedIndex)
-	}
+	debugLog("clusterState.Nodes updated. Current nodes: %v", clusterState.Nodes)
 }
 
 // Message receiver routes all messages through main loop
@@ -1913,47 +2428,336 @@ func messageReceiver() {
 	}
 }
 
-// Handle incoming message from a specific connection
-func handleIncomingMessage(nodeID uint64, conn net.Conn) {
-	// Set read timeout
-	conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+// Return codes of the proposing entry points (pgraft_go_append_log,
+// pgraft_go_add_peer, pgraft_go_remove_peer).
+const (
+	proposeNotRunning = -1 // raft is not running
+	proposeTooLarge   = -2 // payload exceeds what can be applied
+	proposeFailed     = -3 // raft did not accept the proposal in time
+	proposeTimedOut   = -4 // accepted, but not applied in time
+	proposeStopped    = -5 // shut down while waiting
+)
 
-	// Read message length first
-	var msgLen uint32
-	// Use io.ReadFull to ensure all 4 bytes are read
-	buf := make([]byte, 4)
-	if _, err := io.ReadFull(conn, buf); err != nil {
-		if err != io.EOF && !strings.Contains(err.Error(), "use of closed network connection") {
-			logWarning("Failed to read message length from node %d: %v", nodeID, err)
-		}
-		return // No message or timeout, or connection closed
+// How long a proposal may wait for raft to accept it (raft blocks proposals
+// while no leader is known), and then for it to be applied.
+const (
+	proposeTimeout = 5 * time.Second
+	applyTimeout   = 10 * time.Second
+)
+
+var (
+	errApplyTimeout = errors.New("not applied within the timeout")
+	errStopped      = errors.New("raft is shutting down")
+)
+
+// proposeErrorCode maps an error from proposeAndWait or
+// proposeConfChangeAndWait to the code returned to C.
+func proposeErrorCode(err error) C.int {
+	switch {
+	case errors.Is(err, errApplyTimeout):
+		return proposeTimedOut
+	case errors.Is(err, errStopped):
+		return proposeStopped
+	default:
+		return proposeFailed
 	}
-	msgLen = binary.BigEndian.Uint32(buf)
-
-	// Read message data
-	msgData := make([]byte, msgLen)
-	if _, err := io.ReadFull(conn, msgData); err != nil {
-		if err != io.EOF && !strings.Contains(err.Error(), "use of closed network connection") {
-			logWarning("Failed to read message data from node %d: %v", nodeID, err)
-		}
-		return
-	}
-
-	// Parse as raftpb.Message
-	var msg raftpb.Message
-	if err := msg.Unmarshal(msgData); err != nil {
-		logInfo("failed to unmarshal incoming message: %v", err)
-		return
-	}
-
-	// Step the message
-	raftNode.Step(raftCtx, msg)
-	atomic.AddInt64(&messagesProcessed, 1)
 }
 
-// Apply committed entry to state machine
-func applyEntry(entry raftpb.Entry) {
-	logInfo("applying committed entry: index=%d, term=%d, type=%s",
+// liveNode returns the raft node and whether raft is running.  raftMutex is
+// held only while reading, never across a proposal or a wait: the receiver
+// takes it to step every incoming message, votes included.
+func liveNode() (raft.Node, bool) {
+	raftMutex.RLock()
+	defer raftMutex.RUnlock()
+
+	if atomic.LoadInt32(&running) == 0 || raftNode == nil {
+		return nil, false
+	}
+	return raftNode, true
+}
+
+// isMember says whether id is a voter or learner in the configuration.
+func isMember(cfg tracker.Config, id uint64) bool {
+	if _, ok := cfg.Voters[0][id]; ok {
+		return true
+	}
+	if _, ok := cfg.Voters[1][id]; ok {
+		return true
+	}
+	if _, ok := cfg.Learners[id]; ok {
+		return true
+	}
+	_, ok := cfg.LearnersNext[id]
+	return ok
+}
+
+// Waiters for proposals to be applied.  A data proposal is matched by its
+// payload (every payload carries a client id and a timestamp), a
+// configuration change by its type and node.  Each key holds a FIFO of
+// waiters so that identical payloads are matched in order.
+var (
+	applyWaitMu     sync.Mutex
+	dataWaiters     = make(map[string][]chan struct{})
+	confWaiters     = make(map[string][]chan struct{})
+	applyWaiterRefs int32 // number of registered waiters, read without the lock
+)
+
+func confWaitKey(t raftpb.ConfChangeType, id uint64) string {
+	return fmt.Sprintf("%d/%d", int32(t), id)
+}
+
+func addWaiter(m map[string][]chan struct{}, key string) chan struct{} {
+	ch := make(chan struct{})
+	applyWaitMu.Lock()
+	m[key] = append(m[key], ch)
+	atomic.AddInt32(&applyWaiterRefs, 1)
+	applyWaitMu.Unlock()
+	return ch
+}
+
+// dropWaiter removes ch, returning false if it was already notified.
+func dropWaiter(m map[string][]chan struct{}, key string, ch chan struct{}) bool {
+	applyWaitMu.Lock()
+	defer applyWaitMu.Unlock()
+
+	list := m[key]
+	for i, c := range list {
+		if c == ch {
+			list = append(list[:i], list[i+1:]...)
+			if len(list) == 0 {
+				delete(m, key)
+			} else {
+				m[key] = list
+			}
+			atomic.AddInt32(&applyWaiterRefs, -1)
+			return true
+		}
+	}
+	return false
+}
+
+// notifyWaiter wakes the oldest waiter for key, if any.
+func notifyWaiter(m map[string][]chan struct{}, key string) {
+	if atomic.LoadInt32(&applyWaiterRefs) == 0 {
+		return
+	}
+	applyWaitMu.Lock()
+	defer applyWaitMu.Unlock()
+
+	list, ok := m[key]
+	if !ok {
+		return
+	}
+	close(list[0])
+	if len(list) == 1 {
+		delete(m, key)
+	} else {
+		m[key] = list[1:]
+	}
+	atomic.AddInt32(&applyWaiterRefs, -1)
+}
+
+// waitApplied waits for ch to be closed, giving up after applyTimeout or on
+// shutdown.  On giving up it unregisters the waiter; if that finds the waiter
+// already notified, the proposal was applied after all.
+func waitApplied(m map[string][]chan struct{}, key string, ch chan struct{}) error {
+	timer := time.NewTimer(applyTimeout)
+	defer timer.Stop()
+
+	var err error
+	select {
+	case <-ch:
+		return nil
+	case <-timer.C:
+		err = errApplyTimeout
+	case <-raftCtx.Done():
+		err = errStopped
+	case <-stopChan:
+		err = errStopped
+	}
+	if !dropWaiter(m, key, ch) {
+		return nil
+	}
+	return err
+}
+
+// proposeAndWait proposes data and waits until the entry has been committed
+// and handed to the apply queue.
+func proposeAndWait(node raft.Node, data []byte) error {
+	key := string(data)
+	ch := addWaiter(dataWaiters, key)
+
+	ctx, cancel := context.WithTimeout(raftCtx, proposeTimeout)
+	err := node.Propose(ctx, data)
+	cancel()
+	if err != nil {
+		dropWaiter(dataWaiters, key, ch)
+		return fmt.Errorf("proposal not accepted: %w", err)
+	}
+
+	return waitApplied(dataWaiters, key, ch)
+}
+
+// confChangeMu serializes the configuration changes proposed from this node.
+// raft accepts one pending change at a time and silently turns a second one
+// into an empty entry, so the next change is proposed only once the previous
+// one has been applied.
+var confChangeMu sync.Mutex
+
+// proposeConfChangeAndWait proposes a configuration change and waits until
+// it has been applied.
+func proposeConfChangeAndWait(node raft.Node, cc raftpb.ConfChange) error {
+	confChangeMu.Lock()
+	defer confChangeMu.Unlock()
+
+	key := confWaitKey(cc.Type, cc.NodeID)
+	ch := addWaiter(confWaiters, key)
+
+	ctx, cancel := context.WithTimeout(raftCtx, proposeTimeout)
+	err := node.ProposeConfChange(ctx, cc)
+	cancel()
+	if err != nil {
+		dropWaiter(confWaiters, key, ch)
+		return fmt.Errorf("configuration change not accepted: %w", err)
+	}
+
+	return waitApplied(confWaiters, key, ch)
+}
+
+// Results of pgraft_enqueue_for_apply_from_go (see pgraft_core.h).
+const (
+	applyEnqueued = 0
+	applyRetry    = 1
+	applyTooLarge = -1
+)
+
+// applyRetryDelay is how long the Ready loop waits before offering an entry
+// to a full apply queue again.
+const applyRetryDelay = 10 * time.Millisecond
+
+// maxProposalBytes returns the largest payload that can be proposed: anything
+// bigger could be committed but never handed to the apply queue.
+func maxProposalBytes() int {
+	return int(C.pgraft_apply_max_payload_from_go())
+}
+
+// checkProposalSize refuses a payload that the apply queue could not carry.
+func checkProposalSize(n int) error {
+	if limit := maxProposalBytes(); n > limit {
+		return fmt.Errorf("entry of %d bytes exceeds the %d byte limit", n, limit)
+	}
+	return nil
+}
+
+// stopping reports whether the node is being shut down.
+func stopping() bool {
+	select {
+	case <-raftCtx.Done():
+		return true
+	case <-stopChan:
+		return true
+	default:
+		return false
+	}
+}
+
+// enqueueForApply hands a committed entry to the C apply queue, waiting for
+// room if the queue is full.  It returns false only if the node is shut down
+// while waiting, in which case the entry has not been handed over.
+//
+// The entry is never dropped because the queue is full: that used to happen,
+// and appliedIndex was advanced anyway, so the entry was never applied on
+// this node and was later compacted out of the log.  Waiting here holds back
+// the Ready loop, and so Advance(), until the worker catches up.
+func enqueueForApply(entry raftpb.Entry) bool {
+	waited := false
+	for {
+		rc := C.pgraft_enqueue_for_apply_from_go(C.ulonglong(entry.Index),
+			(*C.char)(unsafe.Pointer(&entry.Data[0])), C.ulong(len(entry.Data)))
+
+		switch int(rc) {
+		case applyEnqueued:
+			if waited {
+				debugLog("apply queue has room again at entry %d", entry.Index)
+			}
+			return true
+		case applyTooLarge:
+			// Every node refuses the same entry, so skipping it keeps the
+			// nodes consistent with each other.  It can only have been
+			// proposed by a node that does not check the size.
+			logError("committed entry %d is %d bytes, more than the apply queue "+
+				"accepts (%d); skipping it", entry.Index, len(entry.Data), maxProposalBytes())
+			return true
+		}
+
+		if !waited {
+			debugLog("apply queue full at entry %d, waiting for the worker", entry.Index)
+			waited = true
+		}
+		select {
+		case <-raftCtx.Done():
+			return false
+		case <-stopChan:
+			return false
+		case <-time.After(applyRetryDelay):
+		}
+	}
+}
+
+// queueSnapshotRestore hands a snapshot's state machine image to the C apply
+// queue, in order with the committed entries.  With wait set it waits for
+// room as enqueueForApply does, and returns false only if the node is shut
+// down first; without it, it tries once.
+//
+// A snapshot with no data was written before snapshots carried the state
+// machine.  It holds nothing to restore, and the store is left as it is
+// rather than emptied.
+func queueSnapshotRestore(snap raftpb.Snapshot, wait bool) bool {
+	index := snap.Metadata.Index
+	if len(snap.Data) == 0 {
+		logWarning("raft snapshot at index %d carries no state machine data "+
+			"(it was written by an older release); the key/value store is "+
+			"left as it is", index)
+		return true
+	}
+
+	// The worker frees the copy once it has restored from it.
+	data := C.CBytes(snap.Data)
+	for {
+		rc := C.pgraft_enqueue_snapshot_restore_from_go(C.ulonglong(index),
+			(*C.char)(data), C.ulong(len(snap.Data)))
+		if int(rc) == applyEnqueued {
+			logInfo("queued the restore of the state machine from the snapshot "+
+				"at index %d (%d bytes)", index, len(snap.Data))
+			return true
+		}
+		if !wait {
+			C.free(data)
+			return false
+		}
+		select {
+		case <-raftCtx.Done():
+			C.free(data)
+			return false
+		case <-stopChan:
+			C.free(data)
+			return false
+		case <-time.After(applyRetryDelay):
+		}
+	}
+}
+
+// recoverAppliedIndex returns the highest Raft index the local state machine
+// has already applied, as recorded by the C layer.
+func recoverAppliedIndex() uint64 {
+	return uint64(C.pgraft_applied_index_from_go())
+}
+
+// Apply committed entry to state machine.  Returns false if the node is shut
+// down before the entry could be handed over; appliedIndex is then left where
+// it was.
+func applyEntry(entry raftpb.Entry) bool {
+	debugLog("applying committed entry: index=%d, term=%d, type=%s",
 		entry.Index, entry.Term, entry.Type.String())
 
 	// Process different entry types
@@ -1961,625 +2765,591 @@ func applyEntry(entry raftpb.Entry) {
 	case raftpb.EntryNormal:
 		// Apply to PostgreSQL on ALL nodes (leader + followers)
 		if len(entry.Data) == 0 {
-			logInfo("empty entry at index %d, skipping", entry.Index)
-			appliedIndex = entry.Index
-			return
+			atomic.StoreUint64(&appliedIndex, entry.Index)
+			return true
 		}
 
-		// Store committed entry data for background worker to apply
-		// The background worker will read from Raft storage and apply to PostgreSQL
-
-		// Update applied index
-		appliedIndex = entry.Index
-		logInfo("✅ COMMITTED entry %d (len=%d bytes) - READY FOR APPLICATION: %s",
-			entry.Index, len(entry.Data), string(entry.Data))
+		// Hand the committed entry to the C background worker for application
+		// to the local node. The worker drains this queue and calls
+		// pgraft_apply_entry_to_postgres().  appliedIndex moves only once the
+		// queue has accepted the entry.
+		if !enqueueForApply(entry) {
+			return false
+		}
+		atomic.StoreUint64(&appliedIndex, entry.Index)
+		notifyWaiter(dataWaiters, string(entry.Data))
+		debugLog("committed entry %d (%d bytes) enqueued for application",
+			entry.Index, len(entry.Data))
 
 	case raftpb.EntryConfChange:
 		// Apply configuration change
 		var cc raftpb.ConfChange
 		if err := cc.Unmarshal(entry.Data); err != nil {
 			logError("failed to unmarshal ConfChange: %v", err)
-			return
+			return true
 		}
 		applyConfChange(cc)
-		appliedIndex = entry.Index
+		atomic.StoreUint64(&appliedIndex, entry.Index)
+		notifyWaiter(confWaiters, confWaitKey(cc.Type, cc.NodeID))
 
 	case raftpb.EntryConfChangeV2:
 		// Apply configuration change v2
 		var cc raftpb.ConfChangeV2
 		if err := cc.Unmarshal(entry.Data); err != nil {
 			logError("failed to unmarshal ConfChangeV2: %v", err)
-			return
+			return true
 		}
 		applyConfChangeV2(cc)
-		appliedIndex = entry.Index
+		atomic.StoreUint64(&appliedIndex, entry.Index)
 	}
+	return true
 }
 
 // Apply configuration change
 func applyConfChange(cc raftpb.ConfChange) {
-	logInfo("Applying ConfChange: type=%s, node=%d", cc.Type.String(), cc.NodeID)
+	logInfo("applying configuration change: %s node %d", cc.Type.String(), cc.NodeID)
 
-	// CRITICAL: Actually apply the configuration change to the Raft node
-	if raftNode != nil {
-		logInfo("Applying ConfChange to Raft node")
-		raftNode.ApplyConfChange(cc)
-		logInfo("ConfChange applied to Raft node successfully")
-	} else {
-		logInfo("ERROR - Raft node is nil, cannot apply ConfChange")
-		return
-	}
-
-	switch cc.Type {
-	case raftpb.ConfChangeAddNode:
-		logInfo("Added node %d to cluster", cc.NodeID)
-		// Update transport membership
-		updateTransportMembership()
-	case raftpb.ConfChangeRemoveNode:
-		logInfo("Removed node %d from cluster", cc.NodeID)
-		// Update transport membership
-		updateTransportMembership()
-	case raftpb.ConfChangeUpdateNode:
-		logInfo("Updated node %d in cluster", cc.NodeID)
-		// Update transport membership
-		updateTransportMembership()
-	}
-}
-
-// Update transport membership to match Raft configuration
-func updateTransportMembership() {
-	logInfo("Updating transport membership")
-
-	// Get current Raft status to see the configuration
 	if raftNode == nil {
-		logInfo("WARNING - Raft node is nil, cannot update transport membership")
+		logError("Raft node is nil, cannot apply ConfChange")
 		return
 	}
 
-	status := raftNode.Status()
-	logInfo("Current Raft configuration: voters=%v, learners=%v", status.Config.Voters, status.Config.Learners)
-
-	// The Raft node's configuration is automatically updated by ApplyConfChange
-	// We just need to ensure our transport layer knows about the changes
-	nodesMutex.Lock()
-	defer nodesMutex.Unlock()
-
-	// Remove nodes that are no longer in the configuration
-	for id := range status.Config.Voters {
-		found := false
-		for voterID := range status.Config.Voters {
-			if id == voterID {
-				found = true
-				break
-			}
-		}
-		if !found && uint64(id) != raftConfig.ID {
-			logInfo("Removing disconnected node %d from transport membership", id)
-			delete(nodes, uint64(id))
-			// Also close and remove connection if it exists
-			connMutex.Lock()
-			if managedConn, ok := connections[uint64(id)]; ok {
-				managedConn.Conn.Close()
-				delete(connections, uint64(id))
-			}
-			connMutex.Unlock()
-		}
-	}
-	for id := range status.Config.Learners {
-		found := false
-		for learnerID := range status.Config.Learners {
-			if id == learnerID {
-				found = true
-				break
-			}
-		}
-		if !found && id != raftConfig.ID {
-			logInfo("Removing disconnected learner node %d from transport membership", id)
-			delete(nodes, id)
-			// Also close and remove connection if it exists
-			connMutex.Lock()
-			if managedConn, ok := connections[id]; ok {
-				managedConn.Conn.Close()
-				delete(connections, id)
-			}
-			connMutex.Unlock()
-		}
+	prev := getConfState()
+	if cs := raftNode.ApplyConfChange(cc); cs != nil {
+		setConfState(*cs)
 	}
 
-	logInfo("Transport membership updated - nodes: %v", nodes)
+	// The member's address travels in the change's Context, so every node
+	// learns it when the change is applied, not just the node where
+	// add_node ran.
+	switch cc.Type {
+	case raftpb.ConfChangeAddNode, raftpb.ConfChangeAddLearnerNode, raftpb.ConfChangeUpdateNode:
+		recordPeerAddress(cc.NodeID, cc.Context)
+	}
+
+	updateTransportMembership(prev, getConfState())
 }
 
 // Apply configuration change v2
 func applyConfChangeV2(cc raftpb.ConfChangeV2) {
-	logInfo("Applying ConfChangeV2: changes=%d", len(cc.Changes))
+	logInfo("applying configuration change with %d steps", len(cc.Changes))
 
-	// CRITICAL: Actually apply the configuration change to the Raft node
-	if raftNode != nil {
-		logInfo("Applying ConfChangeV2 to Raft node")
-		raftNode.ApplyConfChange(cc)
-		logInfo("ConfChangeV2 applied to Raft node successfully")
-	} else {
-		logInfo("ERROR - Raft node is nil, cannot apply ConfChangeV2")
+	if raftNode == nil {
+		logError("Raft node is nil, cannot apply ConfChangeV2")
 		return
 	}
 
-	for _, change := range cc.Changes {
-		switch change.Type {
-		case raftpb.ConfChangeAddNode:
-			logInfo("Added node %d to cluster", change.NodeID)
-		case raftpb.ConfChangeRemoveNode:
-			logInfo("Removed node %d from cluster", change.NodeID)
-		case raftpb.ConfChangeUpdateNode:
-			logInfo("Updated node %d in cluster", change.NodeID)
+	prev := getConfState()
+	if cs := raftNode.ApplyConfChange(cc); cs != nil {
+		setConfState(*cs)
+	}
+
+	// A V2 change has one Context for all of its steps, so it can only
+	// carry an address when it adds a single member.
+	if len(cc.Changes) == 1 {
+		switch cc.Changes[0].Type {
+		case raftpb.ConfChangeAddNode, raftpb.ConfChangeAddLearnerNode, raftpb.ConfChangeUpdateNode:
+			recordPeerAddress(cc.Changes[0].NodeID, cc.Context)
 		}
 	}
 
-	// Update transport membership
-	updateTransportMembership()
+	updateTransportMembership(prev, getConfState())
 }
 
-// Process outgoing messages through comm module
-func processMessage(msg raftpb.Message) {
-	// Convert message to bytes
-	data, err := msg.Marshal()
+// recordPeerAddress stores the peer address carried in a configuration
+// change's Context.
+func recordPeerAddress(id uint64, context []byte) {
+	if len(context) == 0 {
+		return
+	}
+	addr := string(context)
+	if _, _, err := net.SplitHostPort(addr); err != nil {
+		logWarning("ignoring malformed address %q for node %d: %v", addr, id, err)
+		return
+	}
+
+	nodesMutex.Lock()
+	old, known := nodes[id]
+	nodes[id] = addr
+	nodesMutex.Unlock()
+
+	if !known || old != addr {
+		logInfo("node %d is at %s", id, addr)
+	}
+}
+
+// dropPeer forgets a member that has left the configuration: its connection,
+// its address and its activity record.  This node itself is never dropped.
+func dropPeer(id uint64) {
+	if id == raftConfig.ID {
+		logInfo("this node (%d) has been removed from the cluster", id)
+		return
+	}
+
+	connMutex.Lock()
+	if mc, ok := connections[id]; ok {
+		if mc.Conn != nil {
+			mc.Conn.Close()
+		}
+		delete(connections, id)
+	}
+	connMutex.Unlock()
+
+	nodesMutex.Lock()
+	delete(nodes, id)
+	nodesMutex.Unlock()
+
+	peerLastHeardMutex.Lock()
+	delete(peerLastHeard, id)
+	peerLastHeardMutex.Unlock()
+}
+
+// updateTransportMembership brings the transport in line with a new
+// configuration: members that were in prev but are not in cur have left, so
+// their connections and addresses are dropped.  The member addresses are then
+// saved, so that a restart can still reach members whose configuration
+// change has been compacted out of the log.
+func updateTransportMembership(prev, cur raftpb.ConfState) {
+	now := confMembers(cur)
+	for id := range confMembers(prev) {
+		if !now[id] {
+			logInfo("node %d has left the configuration", id)
+			dropPeer(id)
+		}
+	}
+
+	if err := saveMembers(cur); err != nil {
+		logError("cannot save the member addresses: %v", err)
+	}
+}
+
+// confMembers returns every node in a configuration: voters, learners, and
+// both sides of a joint configuration.
+func confMembers(cs raftpb.ConfState) map[uint64]bool {
+	m := make(map[uint64]bool)
+	for _, list := range [][]uint64{cs.Voters, cs.Learners, cs.VotersOutgoing, cs.LearnersNext} {
+		for _, id := range list {
+			m[id] = true
+		}
+	}
+	return m
+}
+
+// sortedMembers returns the members of a configuration in ID order.
+func sortedMembers(cs raftpb.ConfState) []uint64 {
+	var ids []uint64
+	for id := range confMembers(cs) {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	return ids
+}
+
+// membersPath is the file holding the address of every member.
+func membersPath() string {
+	return filepath.Join(raftStorage.dataDir, fmt.Sprintf("node_%d_members.json", raftStorage.nodeID))
+}
+
+// saveMembers writes the address of every member of cs to the members file.
+func saveMembers(cs raftpb.ConfState) error {
+	addrs := make(map[string]string)
+	nodesMutex.RLock()
+	for id := range confMembers(cs) {
+		if addr, ok := nodes[id]; ok {
+			addrs[strconv.FormatUint(id, 10)] = addr
+		}
+	}
+	nodesMutex.RUnlock()
+
+	data, err := json.Marshal(addrs)
 	if err != nil {
-		logInfo("failed to marshal message: %v", err)
-		return
+		return err
 	}
 
-	// Send to specific node
-	if msg.To != 0 {
-		sendToNode(msg.To, data)
-	} else {
-		// Broadcast to all nodes
-		broadcastToAllNodes(data)
+	path := membersPath()
+	tmp := path + ".tmp"
+	if err := writeFileSync(tmp, data, 0600); err != nil {
+		return err
 	}
-
-	atomic.AddInt64(&messagesProcessed, 1)
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	return syncDir(raftStorage.dataDir)
 }
 
-// Send message to specific node
-func sendToNode(nodeID uint64, data []byte) {
-	connMutex.RLock()
-	conn, exists := connections[nodeID]
-	connMutex.RUnlock()
-
-	if !exists {
-		logInfo("no connection to node %d, requesting reconnection", nodeID)
-		reconnectChan <- nodeID
-		return
-	}
-
-	// Send message length first
-	if err := writeUint32(conn.Conn, uint32(len(data))); err != nil {
-		logInfo("failed to send message length to node %d: %v", nodeID, err)
-		// Clean up broken connection
-		conn.Mutex.Lock()
-		if existingConn, ok := connections[nodeID]; ok && existingConn == conn {
-			existingConn.Conn.Close()
-			delete(connections, nodeID)
-			logInfo("Cleaned up broken connection for node %d", nodeID)
-		}
-		conn.Mutex.Unlock()
-		reconnectChan <- nodeID // Signal for reconnection
-		return
-	}
-
-	// Send message data
-	if _, err := conn.Conn.Write(data); err != nil {
-		logInfo("failed to send message to node %d: %v", nodeID, err)
-		// Clean up broken connection
-		conn.Mutex.Lock()
-		if existingConn, ok := connections[nodeID]; ok && existingConn == conn {
-			existingConn.Conn.Close()
-			delete(connections, nodeID)
-			logInfo("Cleaned up broken connection for node %d", nodeID)
-		}
-		conn.Mutex.Unlock()
-		reconnectChan <- nodeID // Signal for reconnection
-		return
-	}
-
-	logInfo("sent message to node %d, size %d", nodeID, len(data))
-}
-
-// Broadcast message to all nodes
-func broadcastToAllNodes(data []byte) {
-	connMutex.RLock()
-	defer connMutex.RUnlock()
-
-	for nodeID := range connections {
-		go sendToNode(nodeID, data)
-	}
-}
-
-// Process committed log entries
-func processCommittedEntry(entry raftpb.Entry) {
-	// Update committed index
-	if entry.Index > committedIndex {
-		committedIndex = entry.Index
-	}
-
-	// Process configuration changes
-	if entry.Type == raftpb.EntryConfChange {
-		var cc raftpb.ConfChange
-		cc.Unmarshal(entry.Data)
-		raftNode.ApplyConfChange(cc)
-	}
-
-	// Update applied index
-	appliedIndex = entry.Index
-
-	logInfo("applied entry %d, term %d, type %s",
-		entry.Index, entry.Term, entry.Type.String())
-}
-
-// Start network server to accept incoming connections
-func startNetworkServer(address string, port int) {
-	listener, err := net.Listen("tcp", fmt.Sprintf("%s:%d", address, port))
+// loadMembers reads the members file.  A missing file is not an error; the
+// map is then nil.
+func loadMembers() (map[uint64]string, error) {
+	data, err := os.ReadFile(membersPath())
 	if err != nil {
-		logError("Failed to start network server on %s:%d: %v", address, port, err)
-		return
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
 	}
-	defer listener.Close()
 
-	logInfo("Network server listening on %s:%d", address, port)
+	var raw map[string]string
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil, fmt.Errorf("%s: %v", membersPath(), err)
+	}
+
+	members := make(map[uint64]string, len(raw))
+	for k, v := range raw {
+		id, err := strconv.ParseUint(k, 10, 64)
+		if err != nil || id == 0 {
+			return nil, fmt.Errorf("%s: bad node id %q", membersPath(), k)
+		}
+		members[id] = v
+	}
+	return members, nil
+}
+
+// startNetworkServer accepts peer connections until raft is stopped.
+func startNetworkServer(listener net.Listener) {
+	ctx, stop := raftCtx, stopChan
+	go func() {
+		select {
+		case <-ctx.Done():
+		case <-stop:
+		}
+		listener.Close()
+	}()
 
 	for {
-		select {
-		case <-raftCtx.Done():
-			logInfo("INFO - Network server shutting down")
-			return
-		case <-stopChan:
-			logInfo("INFO - Network server stopping")
-			return
-		default:
-			// Set a timeout for accepting connections
-			listener.(*net.TCPListener).SetDeadline(time.Now().Add(1 * time.Second))
-			conn, err := listener.Accept()
-			if err != nil {
-				if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
-					continue // Timeout is expected, continue listening
-				}
-				logWarning("Failed to accept connection: %v", err)
-				continue
+		conn, err := listener.Accept()
+		if err != nil {
+			select {
+			case <-ctx.Done():
+				return
+			case <-stop:
+				return
+			default:
 			}
-
-			// Handle incoming connection in a goroutine
-			go handleIncomingConnection(conn)
+			logWarning("Failed to accept connection: %v", err)
+			time.Sleep(100 * time.Millisecond)
+			continue
 		}
+		go handleIncomingConnection(conn)
 	}
 }
 
 // Handle incoming connection from a peer
 func handleIncomingConnection(conn net.Conn) {
-	defer conn.Close()
-
+	setPeerKeepAlive(conn)
 	remoteAddr := conn.RemoteAddr().String()
-	logInfo("Incoming connection from %s", remoteAddr)
 
-	// Read node ID from connection (first 4 bytes)
-	var nodeID uint32
-	if err := readUint32(conn, &nodeID); err != nil {
-		logWarning("Failed to read node ID from %s: %v", remoteAddr, err)
+	conn.SetDeadline(time.Now().Add(peerFrameTimeout))
+	id, err := acceptHandshake(conn)
+	conn.SetDeadline(time.Time{})
+	if err != nil {
+		logWarning("rejecting peer connection from %s: %v", remoteAddr, err)
+		conn.Close()
 		return
 	}
 
-	logInfo("Connection from node %d at %s", nodeID, remoteAddr)
+	debugLog("authenticated connection from node %d at %s", id, remoteAddr)
 
-	// Store connection
-	connMutex.Lock()
-	connections[uint64(nodeID)] = &ManagedConnection{Conn: conn}
-	connMutex.Unlock()
-
-	// Keep connection alive and handle messages
-	handleConnectionMessages(uint64(nodeID), conn)
+	// The peer dials only when it has no connection to us, so whatever we
+	// hold for it is stale: replace it.
+	registerConn(id, conn)
+	handleConnectionMessages(id, conn)
 }
 
-// Handle messages from a connection
+// Peer authentication.
+//
+// Every connection starts with a challenge-response handshake keyed by
+// pgraft.initial_cluster_token, in which each side proves that it knows the
+// token without sending it:
+//
+//	dialer   -> acceptor  magic, dialer ID, dialer nonce
+//	acceptor -> dialer    acceptor nonce, HMAC("accept", ids, nonces)
+//	dialer   -> acceptor  HMAC("dial", ids, nonces)
+//
+// The MACs cover both node IDs and both nonces, so a handshake cannot be
+// replayed, and the dialer also checks that it reached the node it meant to.
+// Once a connection is authenticated, every message on it must come from
+// the authenticated peer and be addressed to this node.
+const (
+	peerMagic     = "PGRF"
+	peerProtoVer  = 1
+	peerNonceSize = 16
+)
+
+var (
+	peerAuthKey    []byte
+	peerListenHost string
+)
+
+// derivePeerAuthKey turns the cluster token into the HMAC key.
+func derivePeerAuthKey(token string) []byte {
+	sum := sha256.Sum256([]byte("pgraft peer authentication\x00" + token))
+	return sum[:]
+}
+
+func peerMAC(role string, dialer, acceptor uint64, dialerNonce, acceptorNonce []byte) []byte {
+	mac := hmac.New(sha256.New, peerAuthKey)
+	mac.Write([]byte(role))
+	var ids [16]byte
+	binary.BigEndian.PutUint64(ids[:8], dialer)
+	binary.BigEndian.PutUint64(ids[8:], acceptor)
+	mac.Write(ids[:])
+	mac.Write(dialerNonce)
+	mac.Write(acceptorNonce)
+	return mac.Sum(nil)
+}
+
+func newNonce() ([]byte, error) {
+	nonce := make([]byte, peerNonceSize)
+	_, err := rand.Read(nonce)
+	return nonce, err
+}
+
+// dialHandshake authenticates a connection this node dialed to node peer.
+func dialHandshake(conn net.Conn, peer uint64) error {
+	self := raftConfig.ID
+	nonce, err := newNonce()
+	if err != nil {
+		return err
+	}
+
+	hello := make([]byte, 0, len(peerMagic)+1+8+peerNonceSize)
+	hello = append(hello, peerMagic...)
+	hello = append(hello, peerProtoVer)
+	hello = binary.BigEndian.AppendUint64(hello, self)
+	hello = append(hello, nonce...)
+	if _, err := conn.Write(hello); err != nil {
+		return err
+	}
+
+	reply := make([]byte, peerNonceSize+sha256.Size)
+	if _, err := io.ReadFull(conn, reply); err != nil {
+		return err
+	}
+	theirNonce, theirMAC := reply[:peerNonceSize], reply[peerNonceSize:]
+	if !hmac.Equal(theirMAC, peerMAC("accept", self, peer, nonce, theirNonce)) {
+		return fmt.Errorf("node %d failed authentication (wrong node, or a different pgraft.initial_cluster_token)", peer)
+	}
+
+	_, err = conn.Write(peerMAC("dial", self, peer, nonce, theirNonce))
+	return err
+}
+
+// acceptHandshake authenticates an incoming connection and returns the ID of
+// the peer on the other end.
+func acceptHandshake(conn net.Conn) (uint64, error) {
+	self := raftConfig.ID
+
+	hello := make([]byte, len(peerMagic)+1+8+peerNonceSize)
+	if _, err := io.ReadFull(conn, hello); err != nil {
+		return 0, err
+	}
+	if string(hello[:len(peerMagic)]) != peerMagic || hello[len(peerMagic)] != peerProtoVer {
+		return 0, errors.New("not a pgraft peer, or an incompatible version")
+	}
+	peer := binary.BigEndian.Uint64(hello[len(peerMagic)+1:])
+	theirNonce := hello[len(peerMagic)+1+8:]
+	if peer == 0 || peer == self {
+		return 0, fmt.Errorf("invalid node ID %d", peer)
+	}
+
+	nonce, err := newNonce()
+	if err != nil {
+		return 0, err
+	}
+	reply := append(append([]byte(nil), nonce...), peerMAC("accept", peer, self, theirNonce, nonce)...)
+	if _, err := conn.Write(reply); err != nil {
+		return 0, err
+	}
+
+	proof := make([]byte, sha256.Size)
+	if _, err := io.ReadFull(conn, proof); err != nil {
+		return 0, err
+	}
+	if !hmac.Equal(proof, peerMAC("dial", peer, self, theirNonce, nonce)) {
+		return 0, fmt.Errorf("peer claiming to be node %d failed authentication", peer)
+	}
+	return peer, nil
+}
+
+// handleConnectionMessages reads frames from a peer connection until it fails.
+//
+// Waiting for the next frame has no deadline: a connection between two
+// followers carries no traffic at all, and that is not a fault.  Dead peers
+// are found by TCP keepalive and by write errors.  Once a frame has started,
+// though, the rest of it must arrive within peerFrameTimeout, and any error
+// part-way through a frame drops the connection: the stream cannot be
+// resynchronized, and reading on would take payload bytes for a length.
 func handleConnectionMessages(nodeID uint64, conn net.Conn) {
-	connectionErrors := 0
-	maxConsecutiveErrors := 3
+	defer func() {
+		dropConn(nodeID, conn)
+		if shouldDial(nodeID) && !stopping() {
+			requestReconnect(nodeID)
+		}
+	}()
 
 	for {
+		conn.SetReadDeadline(time.Time{})
+		var msgLen uint32
+		if err := readUint32(conn, &msgLen); err != nil {
+			if !stopping() {
+				debugLog("connection to node %d closed: %v", nodeID, err)
+			}
+			return
+		}
+		if msgLen == 0 || msgLen > maxRaftMessageBytes {
+			logWarning("node %d announced a %d byte frame (max %d), dropping connection",
+				nodeID, msgLen, maxRaftMessageBytes)
+			return
+		}
+
+		conn.SetReadDeadline(time.Now().Add(peerFrameTimeout))
+		data := make([]byte, msgLen)
+		if _, err := io.ReadFull(conn, data); err != nil {
+			logWarning("incomplete frame from node %d, dropping connection: %v", nodeID, err)
+			return
+		}
+
+		var msg raftpb.Message
+		if err := msg.Unmarshal(data); err != nil {
+			logWarning("malformed message from node %d, dropping connection: %v", nodeID, err)
+			return
+		}
+
+		// The connection is authenticated as nodeID, so that is the only
+		// sender a message on it may claim to be, and it has to be for us.
+		if msg.From != nodeID || msg.To != raftConfig.ID {
+			logWarning("message on node %d's connection claims to be from %d to %d, dropping connection",
+				nodeID, msg.From, msg.To)
+			return
+		}
+
+		debugLog("received %s from node %d (term %d)", msg.Type, nodeID, msg.Term)
+		notePeerHeard(msg.From)
+
 		select {
-		case <-raftCtx.Done():
-			return
-		case <-stopChan:
-			return
+		case messageChan <- msg:
 		default:
-			// Set aggressive read timeout to detect dead connections faster
-			conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-
-			// Read message length
-			var msgLen uint32
-			if err := readUint32(conn, &msgLen); err != nil {
-				connectionErrors++
-				if connectionErrors >= maxConsecutiveErrors {
-					logWarning("Connection to node %d failed after %d errors, closing: %v", nodeID, connectionErrors, err)
-					// Clean up broken connection
-					connMutex.Lock()
-					if existingConn, ok := connections[nodeID]; ok && existingConn.Conn == conn {
-						existingConn.Conn.Close()
-						delete(connections, nodeID)
-						logInfo("Cleaned up broken connection for node %d", nodeID)
-					}
-					connMutex.Unlock()
-					reconnectChan <- nodeID // Signal for reconnection
-					return
-				}
-				// Short sleep before retry
-				time.Sleep(100 * time.Millisecond)
-				continue
-			}
-
-			// Read message data
-			data := make([]byte, msgLen)
-			if _, err := conn.Read(data); err != nil {
-				connectionErrors++
-				if connectionErrors >= maxConsecutiveErrors {
-					logWarning("Failed to read from node %d after %d errors, closing: %v", nodeID, connectionErrors, err)
-					// Clean up broken connection
-					connMutex.Lock()
-					if existingConn, ok := connections[nodeID]; ok && existingConn.Conn == conn {
-						existingConn.Conn.Close()
-						delete(connections, nodeID)
-						logInfo("Cleaned up broken connection for node %d", nodeID)
-					}
-					connMutex.Unlock()
-					reconnectChan <- nodeID // Signal for reconnection
-					return
-				}
-				time.Sleep(100 * time.Millisecond)
-				continue
-			}
-
-			// Reset error counter on successful read
-			connectionErrors = 0
-
-			// Process message
-			var msg raftpb.Message
-			if err := msg.Unmarshal(data); err != nil {
-				logWarning("Failed to unmarshal message from node %d: %v", nodeID, err)
-				continue
-			}
-
-			logInfo("Received message from node %d: type=%s, term=%d", nodeID, msg.Type.String(), msg.Term)
-
-			// Send message to Raft node
-			select {
-			case messageChan <- msg:
-			default:
-				logWarning("Message channel full, dropping message from node %d", nodeID)
-			}
+			logWarning("Message channel full, dropping message from node %d", nodeID)
 		}
 	}
 }
 
-// Load and connect to configured peers
-func loadAndConnectToPeers() {
-	logInfo("INFO - Starting peer discovery process")
-
-	// Start peer discovery in a separate goroutine to avoid blocking
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				logError("panic in loadAndConnectToPeers goroutine: %v", r)
-			}
-		}()
-
-		// Add timeout to ensure function completes
-		done := make(chan bool, 1)
-		go func() {
-			// Load configuration from file
-			config, err := loadConfiguration()
-			if err != nil {
-				logWarning("Failed to load configuration: %v", err)
-				done <- true
-				return
-			}
-
-			// Parse peer addresses
-			peerAddresses := parsePeerAddresses(config.PeerAddresses)
-			logInfo("Found %d configured peer addresses", len(peerAddresses))
-
-			// Connect to each peer
-			for i, peerAddr := range peerAddresses {
-				nodeID := uint64(i + 1) // Node IDs: 1, 2, 3
-
-				// Skip self-connection (current node is 1)
-				if nodeID == 1 {
-					logInfo("Skipping self-connection to node %d (%s)", nodeID, peerAddr)
-					continue
-				}
-
-				// Check if connection already exists
-				connMutex.Lock()
-				_, exists := connections[nodeID]
-				connMutex.Unlock()
-
-				if exists {
-					logInfo("Connection to node %d already exists, skipping", nodeID)
-					continue
-				}
-
-				// Start connection in a separate goroutine to avoid blocking
-				go establishConnectionWithRetry(nodeID, peerAddr)
-			}
-			logInfo("INFO - Peer discovery process completed")
-			done <- true
-		}()
-
-		// Wait for completion or timeout
-		select {
-		case <-done:
-			logInfo("INFO - Peer discovery completed successfully")
-		case <-time.After(5 * time.Second):
-			logInfo("WARNING - Peer discovery timed out after 5 seconds")
-		}
-	}()
-
-	logInfo("INFO - Peer discovery goroutine started")
-}
-
-// Establish connection with retry logic
-func establishConnectionWithRetry(nodeID uint64, peerAddr string) {
-	// Check if connection already exists before attempting
-	connMutex.Lock()
-	_, exists := connections[nodeID]
-	connMutex.Unlock()
-
-	if exists {
-		logInfo("Connection to node %d already exists, skipping retry", nodeID)
-		return
-	}
-
-	// Start retry logic in a separate goroutine to avoid blocking
-	go func() {
-		maxRetries := 5
-		retryDelay := 2 * time.Second
-
-		for attempt := 0; attempt < maxRetries; attempt++ {
-			err := connectToPeer(nodeID, peerAddr)
-			if err == nil {
-				logInfo("Successfully connected to peer %s (node %d)", peerAddr, nodeID)
-				return
-			}
-
-			log.Printf("pgraft: WARNING - Failed to connect to peer %s (node %d, attempt %d/%d): %v",
-				peerAddr, nodeID, attempt+1, maxRetries, err)
-
-			if attempt < maxRetries-1 {
-				time.Sleep(retryDelay)
-				retryDelay *= 2 // Exponential backoff
-			}
-		}
-
-		logError("failed to connect to peer %s (node %d) after %d attempts",
-			peerAddr, nodeID, maxRetries)
-	}()
-}
-
-// Connect to a specific peer
+// connectToPeer dials a peer and starts reading from the new connection.  It
+// does nothing if a connection to the peer already exists or is being made.
 func connectToPeer(nodeID uint64, peerAddr string) error {
-	conn, err := net.DialTimeout("tcp", peerAddr, 1*time.Second)
+	if !shouldDial(nodeID) {
+		return fmt.Errorf("node %d dials this node, not the other way round", nodeID)
+	}
+
+	connMutex.Lock()
+	if _, ok := connections[nodeID]; ok || dialing[nodeID] {
+		connMutex.Unlock()
+		return nil
+	}
+	dialing[nodeID] = true
+	connMutex.Unlock()
+	defer func() {
+		connMutex.Lock()
+		delete(dialing, nodeID)
+		connMutex.Unlock()
+	}()
+
+	dialer := net.Dialer{Timeout: peerDialTimeout, KeepAliveConfig: peerKeepAliveConfig}
+	conn, err := dialer.Dial("tcp", peerAddr)
 	if err != nil {
 		return fmt.Errorf("failed to dial %s: %v", peerAddr, err)
 	}
 
-	// Send OUR node ID (not the target's ID) so the peer knows who we are
-	myNodeID := raftConfig.ID
-	if err := writeUint32(conn, uint32(myNodeID)); err != nil {
+	conn.SetDeadline(time.Now().Add(peerFrameTimeout))
+	err = dialHandshake(conn, nodeID)
+	conn.SetDeadline(time.Time{})
+	if err != nil {
 		conn.Close()
-		return fmt.Errorf("failed to send node ID: %v", err)
+		logWarning("cannot authenticate with node %d at %s: %v", nodeID, peerAddr, err)
+		return err
 	}
-	logInfo("Sent our node ID %d to peer %d at %s", myNodeID, nodeID, peerAddr)
 
-	// Store connection, ensuring to close any old one first
-	connMutex.Lock()
-	if oldConn, exists := connections[nodeID]; exists {
-		logInfo("Closing old connection to node %d before replacing", nodeID)
-		oldConn.Conn.Close()
-	}
-	connections[nodeID] = &ManagedConnection{Conn: conn}
-	connMutex.Unlock()
+	registerConn(nodeID, conn)
+	logInfo("connected to node %d at %s", nodeID, peerAddr)
 
-	logInfo("Connected to peer %s (node %d)", peerAddr, nodeID)
-
-	// Start message handling for this connection
 	go handleConnectionMessages(nodeID, conn)
-
 	return nil
 }
 
-// Configuration structure
-type PGRaftConfig struct {
-	PeerAddresses string
-	LogLevel      string
-	Port          int
+// Peer connections.
+//
+// There is exactly one connection per pair of members, and it is used in
+// both directions.  The member with the lower ID dials it; the other only
+// accepts.  When both sides dialed, each accepted connection replaced and
+// closed the one the other side had just dialed, and two nodes that dialed
+// each other at the same moment could end up with no working connection,
+// over and over.
+const (
+	peerDialTimeout    = 2 * time.Second
+	peerFrameTimeout   = 10 * time.Second
+	peerRedialInterval = time.Second
+)
+
+// peerKeepAliveConfig makes TCP notice a peer that has gone away without
+// closing its socket, since idle connections have no read deadline.
+var peerKeepAliveConfig = net.KeepAliveConfig{
+	Enable:   true,
+	Idle:     5 * time.Second,
+	Interval: 5 * time.Second,
+	Count:    3,
 }
 
-// Load configuration from file
-func loadConfiguration() (*PGRaftConfig, error) {
-	config := &PGRaftConfig{
-		PeerAddresses: "",
-		LogLevel:      "info",
-		Port:          7400,
-	}
+// dialing holds the peers a connection is being dialed to.  Guarded by
+// connMutex, like connections.
+var dialing = make(map[uint64]bool)
 
-	// Try to read from common configuration locations
-	configPaths := []string{
-		"/Users/ibrarahmed/pgelephant/pge/ram/conf/pgraft.conf",
-		"/etc/pgraft/pgraft.conf",
-		"./pgraft.conf",
-	}
-
-	for _, path := range configPaths {
-		if data, err := os.ReadFile(path); err == nil {
-			logInfo("Loading configuration from %s", path)
-			return parseConfigurationFile(string(data)), nil
-		}
-	}
-
-	logInfo("WARNING - No configuration file found, using defaults")
-	return config, nil
+// shouldDial says whether this node is the one that dials node id.
+func shouldDial(id uint64) bool {
+	return raftConfig != nil && raftConfig.ID < id
 }
 
-// Parse configuration file content
-func parseConfigurationFile(content string) *PGRaftConfig {
-	config := &PGRaftConfig{
-		PeerAddresses: "",
-		LogLevel:      "info",
-		Port:          7400,
-	}
-
-	lines := strings.Split(content, "\n")
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-
-		parts := strings.SplitN(line, "=", 2)
-		if len(parts) != 2 {
-			continue
-		}
-
-		key := strings.TrimSpace(parts[0])
-		value := strings.TrimSpace(parts[1])
-
-		switch key {
-		case "raft_peer_addresses":
-			config.PeerAddresses = value
-		case "raft_log_level":
-			config.LogLevel = value
-		case "raft_port":
-			if port, err := strconv.Atoi(value); err == nil {
-				config.Port = port
-			}
+// peersToDial returns the address of every known peer this node dials.
+func peersToDial() map[uint64]string {
+	peers := make(map[uint64]string)
+	nodesMutex.RLock()
+	for id, addr := range nodes {
+		if shouldDial(id) {
+			peers[id] = addr
 		}
 	}
-
-	return config
+	nodesMutex.RUnlock()
+	return peers
 }
 
-// Parse peer addresses from configuration string
-func parsePeerAddresses(peerAddressesStr string) []string {
-	if peerAddressesStr == "" {
-		return []string{}
+func setPeerKeepAlive(conn net.Conn) {
+	if tc, ok := conn.(*net.TCPConn); ok {
+		tc.SetKeepAliveConfig(peerKeepAliveConfig)
 	}
+}
 
-	addresses := strings.Split(peerAddressesStr, ",")
-	var result []string
+// registerConn makes conn the connection for node id, closing the one it
+// replaces, if any.
+func registerConn(id uint64, conn net.Conn) {
+	connMutex.Lock()
+	old := connections[id]
+	connections[id] = &ManagedConnection{Conn: conn}
+	connMutex.Unlock()
 
-	for _, addr := range addresses {
-		addr = strings.TrimSpace(addr)
-		if addr != "" {
-			result = append(result, addr)
-		}
+	if old != nil && old.Conn != nil && old.Conn != conn {
+		old.Conn.Close()
 	}
+}
 
-	return result
+// dropConn closes conn and forgets it, but only if it is still the
+// connection for node id: a newer connection that has replaced it in the
+// meantime must not be thrown away.
+func dropConn(id uint64, conn net.Conn) {
+	conn.Close()
+	connMutex.Lock()
+	if mc, ok := connections[id]; ok && mc.Conn == conn {
+		delete(connections, id)
+	}
+	connMutex.Unlock()
 }
 
 // ============================================================================
@@ -2598,6 +3368,11 @@ func pgraft_go_replicate_log_entry(data *C.char, dataLen C.int) C.int {
 	// Convert C data to Go
 	goData := C.GoBytes(unsafe.Pointer(data), dataLen)
 
+	if err := checkProposalSize(len(goData)); err != nil {
+		recordError(fmt.Errorf("cannot replicate log entry: %w", err))
+		return C.int(0)
+	}
+
 	// Propose the log entry for replication
 	ctx, cancel := context.WithTimeout(raftCtx, 5*time.Second)
 	defer cancel()
@@ -2608,7 +3383,7 @@ func pgraft_go_replicate_log_entry(data *C.char, dataLen C.int) C.int {
 		return C.int(0)
 	}
 
-	logInfo("proposed log entry for replication, size: %d bytes", len(goData))
+	debugLog("proposed log entry for replication, size: %d bytes", len(goData))
 	return C.int(1)
 }
 
@@ -2625,8 +3400,8 @@ func pgraft_go_get_replication_status() *C.char {
 		"last_snapshot_index": replicationState.lastSnapshotIndex,
 		"replication_lag_ms":  replicationState.replicationLag.Milliseconds(),
 		"is_leader":           pgraft_go_get_leader() != 0,
-		"committed_index":     committedIndex,
-		"applied_index":       appliedIndex,
+		"committed_index":     atomic.LoadUint64(&committedIndex),
+		"applied_index":       atomic.LoadUint64(&appliedIndex),
 	}
 
 	jsonData, err := json.Marshal(status)
@@ -2638,367 +3413,239 @@ func pgraft_go_get_replication_status() *C.char {
 	return C.CString(string(jsonData))
 }
 
-//export pgraft_go_create_snapshot
-func pgraft_go_create_snapshot() *C.char {
-	raftMutex.RLock()
-	defer raftMutex.RUnlock()
+// snapshotThreshold is how many applied entries may accumulate past the last
+// snapshot before we take a new one and compact the log behind it. Set from
+// pgraft.snapshot_count at init.
+var snapshotThreshold uint64 = defaultSnapshotThreshold
 
-	if raftNode == nil {
-		return C.CString("")
+const defaultSnapshotThreshold = 10000
+
+// snapshotLastIndex is the index of the most recent snapshot we created.
+var snapshotLastIndex uint64
+
+// latestConfState is the configuration raft currently holds, captured from the
+// *raftpb.ConfState that ApplyConfChange returns.
+//
+// A snapshot MUST record the real voter set: once the log behind it is
+// compacted, snapshot metadata is the only place a restarting node can recover
+// the configuration from. Snapshotting with an empty ConfState would leave the
+// node with no voters and no way to rejoin.
+//
+// Written by the Ready-processing goroutine, read from others, under
+// confStateMu.
+var (
+	latestConfState raftpb.ConfState
+	confStateMu     sync.RWMutex
+)
+
+// getConfState returns a copy of the configuration raft currently holds.
+func getConfState() raftpb.ConfState {
+	confStateMu.RLock()
+	defer confStateMu.RUnlock()
+
+	cs := latestConfState
+	cs.Voters = append([]uint64(nil), cs.Voters...)
+	cs.Learners = append([]uint64(nil), cs.Learners...)
+	cs.VotersOutgoing = append([]uint64(nil), cs.VotersOutgoing...)
+	cs.LearnersNext = append([]uint64(nil), cs.LearnersNext...)
+	return cs
+}
+
+// setConfState records the configuration raft now holds.
+func setConfState(cs raftpb.ConfState) {
+	confStateMu.Lock()
+	latestConfState = cs
+	confStateMu.Unlock()
+}
+
+// currentConfState returns the best configuration we know, preferring what
+// raft handed us over what storage reports.
+func currentConfState() (raftpb.ConfState, bool) {
+	if cs := getConfState(); len(cs.Voters) > 0 {
+		return cs, true
 	}
 
-	// Create snapshot using etcd-io/raft
-	snapshot, err := raftStorage.CreateSnapshot(committedIndex, &raftpb.ConfState{
-		Voters: getClusterNodes(),
-	}, []byte("pgraft_snapshot_data"))
-
+	_, confState, err := raftStorage.InitialState()
 	if err != nil {
-		recordError(fmt.Errorf("failed to create snapshot: %w", err))
-		return C.CString("")
+		logError("failed to read conf state from storage: %v", err)
+		return raftpb.ConfState{}, false
 	}
 
-	// Update replication state
+	return confState, len(confState.Voters) > 0
+}
+
+// Snapshots of the state machine are taken by the background worker, which
+// applies entries asynchronously: when raft's appliedIndex reaches M, the
+// key/value store may still be some way behind.  So a snapshot is not taken
+// at appliedIndex directly.  Instead a request is put in the apply queue
+// right behind entry M; the worker reaches it with exactly the entries up to
+// M applied, serializes the store and hands the image back, and the next
+// Ready turns it into a raft snapshot at M with the configuration as it was
+// at M, and compacts the log behind it.
+//
+// snapshotRequestIndex is the index of the request outstanding, or 0, and
+// snapshotRequestConf the configuration at that index.  Both are used only by
+// the Ready-processing goroutine.
+var (
+	snapshotRequestIndex uint64
+	snapshotRequestConf  raftpb.ConfState
+)
+
+// maybeCompactLog turns a state machine image the worker produced into a
+// snapshot and compacts the log behind it, and asks for a new image once
+// snapshotThreshold entries have been applied since the last snapshot.
+//
+// Called only from processReady (the single Ready consumer), so it needs no
+// locking of its own beyond what the storage provides.
+func maybeCompactLog() {
+	collectSnapshot()
+	requestSnapshotIfDue()
+}
+
+// requestSnapshotIfDue asks the worker for an image of the state machine at
+// the current applied index, if a snapshot is due.
+func requestSnapshotIfDue() {
+	applied := atomic.LoadUint64(&appliedIndex)
+
+	if snapshotThreshold == 0 || applied < snapshotLastIndex+snapshotThreshold {
+		return
+	}
+
+	// One request at a time.  One the worker has not answered by the time
+	// another snapshotThreshold entries have been applied (it could not
+	// allocate the image, say) is given up on, and a new one made.
+	if snapshotRequestIndex != 0 && applied < snapshotRequestIndex+snapshotThreshold {
+		return
+	}
+
+	confState, ok := currentConfState()
+	if !ok {
+		logWarning("skipping snapshot at index %d: no configuration known yet", applied)
+		return
+	}
+
+	// The request must follow every entry up to applied in the queue, and
+	// it does: processReady has queued them all by now.  If the queue is
+	// full, ask again after the next Ready.
+	if int(C.pgraft_enqueue_snapshot_take_from_go(C.ulonglong(applied))) != applyEnqueued {
+		return
+	}
+	snapshotRequestIndex = applied
+	snapshotRequestConf = confState
+	debugLog("asked for a state machine image at index %d", applied)
+}
+
+// collectSnapshot takes the state machine image the worker produced, if any,
+// stores it as a raft snapshot and compacts the log behind it.
+func collectSnapshot() {
+	var cIndex C.ulonglong
+	var cLen C.ulong
+
+	p := C.pgraft_take_snapshot_from_go(&cIndex, &cLen)
+	if p == nil {
+		return
+	}
+	data := C.GoBytes(unsafe.Pointer(p), C.int(cLen))
+	C.free(unsafe.Pointer(p))
+	index := uint64(cIndex)
+
+	if index != snapshotRequestIndex {
+		debugLog("discarding a state machine image at index %d, superseded", index)
+		return
+	}
+	confState := snapshotRequestConf
+	snapshotRequestIndex = 0
+
+	snapshot, err := raftStorage.CreateSnapshot(index, &confState, data)
+	if err != nil {
+		// A newer snapshot, received from the leader, is already in place.
+		if err == raft.ErrSnapOutOfDate {
+			return
+		}
+		logError("failed to create snapshot at index %d: %v", index, err)
+		return
+	}
+
+	snapshotLastIndex = snapshot.Metadata.Index
+
 	replicationState.replicationMutex.Lock()
 	replicationState.lastSnapshotIndex = snapshot.Metadata.Index
 	replicationState.replicationMutex.Unlock()
 
-	// Serialize snapshot for return
-	snapshotData, err := json.Marshal(map[string]interface{}{
-		"index":     snapshot.Metadata.Index,
-		"term":      snapshot.Metadata.Term,
-		"data":      string(snapshot.Data),
-		"timestamp": time.Now().Unix(),
-	})
+	// Keep a small tail of entries so a slightly lagging follower can still be
+	// caught up with an append rather than a full snapshot transfer.  The log
+	// is never compacted beyond the snapshot, which is what the state
+	// machine image covers.
+	const keepEntries = 1000
 
-	if err != nil {
-		recordError(fmt.Errorf("failed to marshal snapshot: %w", err))
-		return C.CString("")
-	}
-
-	logInfo("created snapshot at index %d", snapshot.Metadata.Index)
-	return C.CString(string(snapshotData))
-}
-
-//export pgraft_go_apply_snapshot
-func pgraft_go_apply_snapshot(snapshotData *C.char) C.int {
-	raftMutex.RLock()
-	defer raftMutex.RUnlock()
-
-	if raftNode == nil {
-		return C.int(0)
-	}
-
-	// Parse snapshot data
-	var snapshotInfo map[string]interface{}
-	err := json.Unmarshal([]byte(C.GoString(snapshotData)), &snapshotInfo)
-	if err != nil {
-		recordError(fmt.Errorf("failed to parse snapshot data: %w", err))
-		return C.int(0)
-	}
-
-	// Create snapshot from data
-	snapshot := raftpb.Snapshot{
-		Data: []byte(snapshotInfo["data"].(string)),
-		Metadata: raftpb.SnapshotMetadata{
-			Index: uint64(snapshotInfo["index"].(float64)),
-			Term:  uint64(snapshotInfo["term"].(float64)),
-		},
-	}
-
-	// Apply snapshot to storage
-	err = raftStorage.ApplySnapshot(snapshot)
-	if err != nil {
-		recordError(fmt.Errorf("failed to apply snapshot: %w", err))
-		return C.int(0)
-	}
-
-	// Update replication state
-	replicationState.replicationMutex.Lock()
-	replicationState.lastSnapshotIndex = snapshot.Metadata.Index
-	replicationState.lastAppliedIndex = snapshot.Metadata.Index
-	replicationState.replicationMutex.Unlock()
-
-	logInfo("applied snapshot at index %d", snapshot.Metadata.Index)
-	return C.int(1)
-}
-
-//export pgraft_go_replicate_to_node
-func pgraft_go_replicate_to_node(nodeID C.uint64_t, data *C.char, dataLen C.int) C.int {
-	raftMutex.RLock()
-	defer raftMutex.RUnlock()
-
-	if raftNode == nil {
-		return C.int(0)
-	}
-
-	// Convert C data to Go
-	goData := C.GoBytes(unsafe.Pointer(data), dataLen)
-
-	// Create message for replication
-	msg := raftpb.Message{
-		Type:    raftpb.MsgApp,
-		To:      uint64(nodeID),
-		From:    raftConfig.ID,
-		Term:    getCurrentTerm(),
-		LogTerm: getCurrentTerm(),
-		Index:   committedIndex,
-		Entries: []raftpb.Entry{
-			{
-				Term:  getCurrentTerm(),
-				Index: committedIndex + 1,
-				Type:  raftpb.EntryNormal,
-				Data:  goData,
-			},
-		},
-	}
-
-	// Send message through the message channel
-	select {
-	case messageChan <- msg:
-		logInfo("sent replication message to node %d", nodeID)
-		return C.int(1)
-	default:
-		recordError(fmt.Errorf("message channel full, cannot replicate to node"))
-		return C.int(0)
-	}
-}
-
-//export pgraft_go_get_replication_lag
-func pgraft_go_get_replication_lag() C.double {
-	replicationState.replicationMutex.RLock()
-	defer replicationState.replicationMutex.RUnlock()
-
-	// Calculate replication lag based on committed vs applied index
-	lag := float64(committedIndex - replicationState.lastAppliedIndex)
-
-	// Update replication lag duration
-	replicationState.replicationLag = time.Duration(lag) * time.Millisecond
-
-	return C.double(lag)
-}
-
-//export pgraft_go_sync_replication
-func pgraft_go_sync_replication() C.int {
-	raftMutex.RLock()
-	defer raftMutex.RUnlock()
-
-	if raftNode == nil {
-		return C.int(0)
-	}
-
-	// Force a replication sync by processing ready channel
-	select {
-	case rd := <-raftNode.Ready():
-		// Process committed entries for replication
-		for _, entry := range rd.CommittedEntries {
-			if entry.Type == raftpb.EntryNormal {
-				// Apply the entry to state machine
-				appliedIndex = entry.Index
-				replicationState.replicationMutex.Lock()
-				replicationState.lastAppliedIndex = entry.Index
-				replicationState.replicationMutex.Unlock()
-
-				logInfo("applied entry %d for replication", entry.Index)
-			}
-		}
-
-		// Advance the node
-		raftNode.Advance()
-		return C.int(1)
-	default:
-		// No ready data available
-		return C.int(0)
-	}
-}
-
-// Helper functions for replication
-func getClusterNodes() []uint64 {
-	// Return current cluster node IDs from actual Raft state
-	if raftNode == nil {
-		return []uint64{}
-	}
-
-	// Get the current configuration from Raft
-	status := raftNode.Status()
-	if len(status.Config.Voters) > 0 {
-		var nodes []uint64
-		for nodeID := range status.Config.Voters {
-			nodes = append(nodes, uint64(nodeID))
-		}
-		return nodes
-	}
-
-	// Fallback to default cluster nodes if no config available
-	return []uint64{1, 2, 3}
-}
-
-// processRaftReady processes Raft ready messages for leader election and log replication
-func processRaftReady() {
-	logInfo("processRaftReady started")
-
-	for {
-		select {
-		case <-raftCtx.Done():
-			logInfo("processRaftReady stopping")
+	if snapshot.Metadata.Index > keepEntries {
+		compactIndex := snapshot.Metadata.Index - keepEntries
+		if err := raftStorage.Compact(compactIndex); err != nil &&
+			err != raft.ErrCompacted {
+			logError("failed to compact log to index %d: %v", compactIndex, err)
 			return
-		case rd := <-raftNode.Ready():
-			logInfo("DEBUG - Processing Raft Ready message")
+		}
+		logInfo("snapshotted at index %d (%d bytes of state) and compacted log to %d",
+			snapshot.Metadata.Index, len(data), compactIndex)
+	} else {
+		logInfo("snapshotted at index %d (%d bytes of state)",
+			snapshot.Metadata.Index, len(data))
+	}
+}
 
-			// Save to storage
-			if !raft.IsEmptyHardState(rd.HardState) {
-				logInfo("Saving hard state: term=%d, commit=%d", rd.HardState.Term, rd.HardState.Commit)
-				raftStorage.SetHardState(rd.HardState)
+// requestReconnect enqueues a reconnection request without ever blocking the
+// caller. The Ready-processing loop calls sendMessage (which requests
+// reconnects); a blocking send on a full reconnectChan would stall Raft
+// entirely, so drop the request instead (the connection monitor's periodic
+// pass will retry).
+func requestReconnect(nodeID uint64) {
+	select {
+	case reconnectChan <- nodeID:
+	default:
+		logWarning("reconnect channel full, dropping reconnect request for node %d", nodeID)
+	}
+}
 
-				// Update cluster state
-				clusterState.CurrentTerm = rd.HardState.Term
-				clusterState.CommitIndex = rd.HardState.Commit
+// deliverMessage sends a raft message and tells raft how it went.
+//
+// raft has to hear about failures.  A follower that was sent a snapshot stays
+// in the snapshot state, with replication to it paused, until raft is told
+// the snapshot finished or failed; nothing else ends that state short of a
+// leadership change.  ReportUnreachable lets raft drop a follower it cannot
+// reach back to probing instead of streaming appends into the void.
+func deliverMessage(msg raftpb.Message) {
+	err := sendMessage(msg)
 
-				// Update cluster state with current term
-				clusterState.CurrentTerm = rd.HardState.Term
-				logInfo("Updated term to %d", rd.HardState.Term)
-			}
-
-			// Save entries
-			if len(rd.Entries) > 0 {
-				logInfo("Saving %d entries", len(rd.Entries))
-				raftStorage.Append(rd.Entries)
-				clusterState.LastIndex = rd.Entries[len(rd.Entries)-1].Index
-			}
-
-			// Check if this node is now the leader
-			status := raftNode.Status()
-			if status.RaftState == raft.StateLeader {
-				if clusterState.LeaderID != raftConfig.ID {
-					clusterState.LeaderID = raftConfig.ID
-					clusterState.State = "leader"
-					logInfo("This node is now the LEADER (node %d)", raftConfig.ID)
-
-					// Update shared memory cluster state
-					updateSharedMemoryClusterState(int64(raftConfig.ID), int64(clusterState.CurrentTerm), "leader")
-				}
-			} else if status.RaftState == raft.StateFollower {
-				if clusterState.State != "follower" {
-					clusterState.State = "follower"
-					logInfo("INFO - This node is now a FOLLOWER")
-
-					// Update shared memory cluster state
-					updateSharedMemoryClusterState(int64(clusterState.LeaderID), int64(clusterState.CurrentTerm), "follower")
-				}
-			} else if status.RaftState == raft.StateCandidate {
-				if clusterState.State != "candidate" {
-					clusterState.State = "candidate"
-					logInfo("INFO - This node is now a CANDIDATE")
-
-					// Update shared memory cluster state
-					updateSharedMemoryClusterState(int64(clusterState.LeaderID), int64(clusterState.CurrentTerm), "candidate")
-				}
-			}
-
-			// Process committed entries
-			for _, entry := range rd.CommittedEntries {
-				if entry.Type == raftpb.EntryConfChange {
-					logInfo("processing configuration change")
-					var cc raftpb.ConfChange
-					cc.Unmarshal(entry.Data)
-
-					switch cc.Type {
-					case raftpb.ConfChangeAddNode:
-						logInfo("adding node %d", cc.NodeID)
-						raftNode.ApplyConfChange(cc)
-					case raftpb.ConfChangeRemoveNode:
-						logInfo("removing node %d", cc.NodeID)
-						raftNode.ApplyConfChange(cc)
-					}
-				} else if entry.Type == raftpb.EntryNormal && len(entry.Data) > 0 {
-					logInfo("processing normal entry: %s", string(entry.Data))
-					// Process normal log entry
-					committedIndex = entry.Index
-					atomic.StoreInt64(&logEntriesCommitted, int64(entry.Index))
-				}
-			}
-
-			// Send messages to peers
-			for _, msg := range rd.Messages {
-				logInfo("Sending message type %s from %d to %d", msg.Type, msg.From, msg.To)
-				sendMessage(msg)
-			}
-
-			// Process state changes
-			if rd.SoftState != nil {
-				logInfo("state changed to %s, leader: %d",
-					raft.StateType(rd.SoftState.RaftState).String(), rd.SoftState.Lead)
-
-				raftMutex.Lock()
-				// Get current term from storage
-				hs, _, _ := raftStorage.InitialState()
-				clusterState.CurrentTerm = hs.Term
-				clusterState.LeaderID = rd.SoftState.Lead
-				clusterState.State = raft.StateType(rd.SoftState.RaftState).String()
-				raftMutex.Unlock()
-
-				// Update shared memory cluster state
-				stateStr := raft.StateType(rd.SoftState.RaftState).String()
-				updateSharedMemoryClusterState(int64(rd.SoftState.Lead), int64(hs.Term), stateStr)
-
-				if rd.SoftState.Lead != 0 {
-					logInfo("leader elected: %d", rd.SoftState.Lead)
-					atomic.StoreInt64(&electionsTriggered, atomic.LoadInt64(&electionsTriggered)+1)
-				}
-			}
-
-			// Advance the node
-			raftNode.Advance()
+	if msg.To == raftConfig.ID {
+		return
+	}
+	if err != nil {
+		debugLog("cannot send %s to node %d: %v", msg.Type, msg.To, err)
+		raftNode.ReportUnreachable(msg.To)
+	}
+	if msg.Type == raftpb.MsgSnap {
+		if err != nil {
+			logWarning("snapshot at index %d could not be sent to node %d: %v",
+				msg.Snapshot.Metadata.Index, msg.To, err)
+			raftNode.ReportSnapshot(msg.To, raft.SnapshotFailure)
+		} else {
+			logInfo("sent snapshot at index %d to node %d",
+				msg.Snapshot.Metadata.Index, msg.To)
+			raftNode.ReportSnapshot(msg.To, raft.SnapshotFinish)
 		}
 	}
 }
 
-// processRaftTicker handles periodic Raft operations
-func processRaftTicker() {
-	logInfo("processRaftTicker started")
-
-	for {
-		select {
-		case <-raftCtx.Done():
-			logInfo("processRaftTicker stopping")
-			return
-		case <-raftTicker.C:
-			if raftNode != nil {
-				// Tick the Raft node (this triggers elections, heartbeats, etc.)
-				raftNode.Tick()
-
-				// Check for ready messages - now handled by raftProcessingLoop
-				// Removing direct interaction with raftNode.Ready() from here.
-				/*
-					select {
-					case rd := <-raftNode.Ready():
-							logInfo("ticker received ready message")
-						raftReady <- rd
-					default:
-						// No ready message
-					}
-				*/
-			} else {
-				logInfo("ticker - raftNode is nil")
-			}
-		}
-	}
-}
-
-func getCurrentTerm() uint64 {
-	// Get current term from storage
-	hs, _, _ := raftStorage.InitialState()
-	return hs.Term
-}
-
-// sendMessage sends a Raft message to a peer
-func sendMessage(msg raftpb.Message) {
-	logInfo("Sending message to node %d: type=%s", msg.To, msg.Type)
+// sendMessage sends a Raft message to a peer, returning an error if it could
+// not be written to the peer's connection.
+func sendMessage(msg raftpb.Message) error {
+	debugLog("Sending message to node %d: type=%s", msg.To, msg.Type)
 
 	// Avoid sending messages to self
 	if msg.To == raftConfig.ID {
-		logInfo("Skipping sending message to self (node %d)", msg.To)
+		debugLog("Skipping sending message to self (node %d)", msg.To)
 		raftNode.Step(raftCtx, msg) // Process message locally for self
-		return
+		return nil
 	}
 
 	nodesMutex.RLock()
@@ -3006,8 +3653,8 @@ func sendMessage(msg raftpb.Message) {
 	nodesMutex.RUnlock()
 
 	if !ok {
-		logWarning("Attempted to send message to unknown node %d", msg.To)
-		return
+		debugLog("Attempted to send message to unknown node %d", msg.To)
+		return fmt.Errorf("no address known for node %d", msg.To)
 	}
 
 	connMutex.RLock()
@@ -3015,93 +3662,48 @@ func sendMessage(msg raftpb.Message) {
 	connMutex.RUnlock()
 
 	if !connExists || managedConn.Conn == nil {
-		// Connection doesn't exist or is closed, request a reconnection.
-		logInfo("Connection to node %d (%s) not found or closed. Requesting reconnection.", msg.To, address)
-		reconnectChan <- msg.To
-		return
+		// Ask for a connection if it is ours to dial; otherwise the peer
+		// will dial us.
+		if shouldDial(msg.To) {
+			requestReconnect(msg.To)
+		}
+		return fmt.Errorf("not connected to node %d (%s)", msg.To, address)
 	}
 
 	data, err := msg.Marshal()
 	if err != nil {
 		logError("Failed to marshal Raft message for node %d: %v", msg.To, err)
-		return
+		return err
 	}
 
 	managedConn.Mutex.Lock() // Protect writes to this specific connection
 	defer managedConn.Mutex.Unlock()
 
+	// Bound the write.  sendMessage is called synchronously from processReady,
+	// so a peer that has gone away without closing its socket would otherwise
+	// block the Ready loop - and therefore all Raft progress - forever.
+	if err := managedConn.Conn.SetWriteDeadline(time.Now().Add(peerWriteTimeout)); err != nil {
+		logWarning("could not set write deadline for node %d: %v", msg.To, err)
+	}
+
 	// Send message length first (4 bytes, big-endian)
 	if err := writeUint32(managedConn.Conn, uint32(len(data))); err != nil {
 		logError("Failed to write message length to node %d (%s): %v", msg.To, address, err)
-		managedConn.Conn.Close()
-		connMutex.Lock()
-		delete(connections, msg.To)
-		connMutex.Unlock()
-		reconnectChan <- msg.To
-		return
+		dropConn(msg.To, managedConn.Conn)
+		return err
 	}
 
 	// Then send the message data
 	if _, err := managedConn.Conn.Write(data); err != nil {
 		logError("Failed to write message data to node %d (%s): %v", msg.To, address, err)
-		managedConn.Conn.Close()
-		connMutex.Lock()
-		delete(connections, msg.To)
-		connMutex.Unlock()
-		reconnectChan <- msg.To
-		return
+		dropConn(msg.To, managedConn.Conn)
+		return err
 	}
 
 	managedConn.LastActivity = time.Now()
 	atomic.AddInt64(&messagesProcessed, 1)
 	debugLog("Sent message to node %d (type=%s, from=%d, term=%d)", msg.To, msg.Type.String(), msg.From, msg.Term)
-}
-
-// processIncomingMessages processes messages from the message channel
-func processIncomingMessages() {
-	logInfo("INFO - Starting message processing loop")
-
-	for {
-		select {
-		case <-raftDone:
-			logInfo("INFO - Message processing loop stopped")
-			return
-		case <-raftCtx.Done():
-			logInfo("INFO - Message processing loop stopped (context cancelled)")
-			return
-		case msg := <-messageChan:
-			if raftNode == nil {
-				logInfo("WARNING - Received message but Raft node is nil")
-				continue
-			}
-
-			logInfo("processing incoming message: type=%s, from=%d, to=%d, term=%d",
-				msg.Type.String(), msg.From, msg.To, msg.Term)
-
-			// Send message to Raft node
-			raftNode.Step(raftCtx, msg)
-
-			// Update cluster state based on message type
-			switch msg.Type {
-			case raftpb.MsgVote, raftpb.MsgVoteResp:
-				// Update term if this is a higher term
-				if msg.Term > clusterState.CurrentTerm {
-					clusterState.CurrentTerm = msg.Term
-					logInfo("Updated term to %d", msg.Term)
-				}
-
-			case raftpb.MsgHeartbeat, raftpb.MsgHeartbeatResp:
-				// Update leader information
-				if msg.Type == raftpb.MsgHeartbeat && msg.From != 0 {
-					clusterState.LeaderID = msg.From
-					clusterState.State = "follower"
-					logInfo("Received heartbeat from leader %d", msg.From)
-				}
-			}
-
-			atomic.AddInt64(&messagesProcessed, 1)
-		}
-	}
+	return nil
 }
 
 // updateSharedMemoryClusterState updates the internal cluster state
@@ -3109,20 +3711,22 @@ func updateSharedMemoryClusterState(leaderID int64, currentTerm int64, state str
 	raftMutex.Lock()
 	defer raftMutex.Unlock()
 
-	logInfo("Updating internal cluster state: leader=%d, term=%d, state=%s", leaderID, currentTerm, state)
+	debugLog("Updating internal cluster state: leader=%d, term=%d, state=%s", leaderID, currentTerm, state)
 
 	// Update the internal cluster state
+	clusterStateMu.Lock()
+	defer clusterStateMu.Unlock()
 	clusterState.LeaderID = uint64(leaderID)
 	clusterState.CurrentTerm = uint64(currentTerm)
 	clusterState.State = state
 
-	logInfo("Internal cluster state updated: %+v", clusterState)
+	debugLog("Internal cluster state updated: %+v", clusterState)
 }
 
 //export pgraft_go_update_cluster_state
 func pgraft_go_update_cluster_state(leaderID C.longlong, currentTerm C.longlong, state *C.char) C.int {
 	// This function will be called from C to update the cluster state
-	logInfo("pgraft_go_update_cluster_state called: leader=%d, term=%d, state=%s", int64(leaderID), int64(currentTerm), C.GoString(state))
+	debugLog("pgraft_go_update_cluster_state called: leader=%d, term=%d, state=%s", int64(leaderID), int64(currentTerm), C.GoString(state))
 
 	// Update the internal cluster state
 	updateSharedMemoryClusterState(int64(leaderID), int64(currentTerm), C.GoString(state))
@@ -3130,19 +3734,26 @@ func pgraft_go_update_cluster_state(leaderID C.longlong, currentTerm C.longlong,
 	return 0
 }
 
+// pgraft_go_start_network_server starts accepting peer connections on the
+// host given in pgraft.listen_peer_urls.  The listener is opened before this
+// returns, so a port that is already taken is reported as a failure.
+//
 //export pgraft_go_start_network_server
 func pgraft_go_start_network_server(port C.int) C.int {
-	logInfo("pgraft_go_start_network_server called with port %d", int(port))
-
 	if atomic.LoadInt32(&running) == 0 {
-		logInfo("ERROR - Cannot start network server, Raft not initialized")
+		logError("cannot start the peer listener: raft is not running")
 		return -1
 	}
 
-	// Start the network server in a goroutine
-	go startNetworkServer("", int(port))
+	addr := net.JoinHostPort(peerListenHost, strconv.Itoa(int(port)))
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		logError("cannot listen for peers on %s: %v", addr, err)
+		return -1
+	}
+	logInfo("listening for peers on %s", addr)
 
-	logInfo("Network server started successfully on port %d", int(port))
+	go startNetworkServer(listener)
 	return 0
 }
 
@@ -3152,146 +3763,70 @@ func pgraft_go_trigger_heartbeat() C.int {
 	defer raftMutex.Unlock()
 
 	if raftNode == nil {
-		logInfo("ERROR - Raft node is nil, cannot trigger heartbeat")
+		debugLog("ERROR - Raft node is nil, cannot trigger heartbeat")
 		return -1
 	}
 
 	status := raftNode.Status()
 	if status.RaftState != raft.StateLeader {
-		logInfo("WARNING - Not leader, cannot trigger heartbeat")
+		debugLog("WARNING - Not leader, cannot trigger heartbeat")
 		return -1
 	}
 
-	// Propose an empty entry to trigger a heartbeat
-	err := raftNode.Propose(raftCtx, []byte("heartbeat"))
-	if err != nil {
-		logError("Failed to propose heartbeat: %v", err)
-		return -1
-	}
-
-	logInfo("INFO - Heartbeat triggered successfully")
+	// NOTE: Do NOT Propose() a data entry here. etcd/raft already emits
+	// heartbeats to followers automatically on each Tick() while this node is
+	// leader. Proposing a "heartbeat" byte string would append a bogus entry
+	// to the replicated log on every call (~1/sec), which now that committed
+	// entries are actually applied would spam parse failures and bloat the
+	// log. Leadership is confirmed above; heartbeats are handled by the tick.
 	return 0
 }
 
-// New connection monitor goroutine
+// connectionMonitor keeps a connection open to every peer this node dials:
+// at once when asked through reconnectChan, and on a periodic sweep that
+// also covers peers nothing has needed to talk to yet.
 func connectionMonitor() {
-	logInfo("Connection monitor started")
-	// Map to track ongoing reconnection attempts and their backoff timers
-	reconnectingNodes := make(map[uint64]*time.Timer)
+	ticker := time.NewTicker(peerRedialInterval)
+	defer ticker.Stop()
+
+	dial := func(id uint64) {
+		nodesMutex.RLock()
+		addr, ok := nodes[id]
+		nodesMutex.RUnlock()
+		if !ok || !shouldDial(id) {
+			return
+		}
+		go func() {
+			if err := connectToPeer(id, addr); err != nil {
+				debugLog("cannot connect to node %d at %s: %v", id, addr, err)
+			}
+		}()
+	}
 
 	for {
 		select {
 		case <-raftCtx.Done():
-			logInfo("Connection monitor stopping (context done)")
 			return
 		case <-stopChan:
-			logInfo("Connection monitor stopping (stop signal)")
 			return
-		case nodeID := <-reconnectChan:
-			// Only attempt to reconnect if not already trying or if backoff expired
-			if _, ok := reconnectingNodes[nodeID]; !ok {
-				logInfo("Initiating reconnection for node %d", nodeID)
-				go func(id uint64) {
-					// Use a backoff strategy for reconnection attempts
-					for i := 0; i < 5; i++ { // Try 5 times
-						// Check if connection is already established (e.g. by another goroutine)
-						connMutex.RLock()
-						_, exists := connections[id]
-						connMutex.RUnlock()
-						if exists {
-							logInfo("Connection to node %d re-established by another process, stopping retry", id)
-							break
-						}
-
-						logInfo("Attempting reconnection to node %d (attempt %d)", id, i+1)
-						if err := connectToPeer(id, nodes[id]); err == nil {
-							logInfo("Reconnected to node %d successfully", id)
-							break
-						} else {
-							logInfo("Failed to reconnect to node %d (attempt %d): %v", id, i+1, err)
-							if i < 4 { // Don't sleep after last attempt
-								time.Sleep(time.Duration(i+1) * 500 * time.Millisecond) // Exponential backoff
-							}
-						}
-					}
-					// After all retries, if still not connected, clean up map entry
-					connMutex.Lock()
-					delete(reconnectingNodes, id)
-					connMutex.Unlock()
-				}(nodeID)
-				reconnectingNodes[nodeID] = time.NewTimer(5 * time.Second) // Prevent immediate retry
-			}
-		case <-time.After(1 * time.Second): // Clean up expired timers for reconnection attempts
-			for nodeID, timer := range reconnectingNodes {
-				select {
-				case <-timer.C:
-					connMutex.Lock()
-					delete(reconnectingNodes, nodeID)
-					connMutex.Unlock()
-				default:
-					// Timer not expired yet
+		case id := <-reconnectChan:
+			dial(id)
+		case <-ticker.C:
+			for id := range peersToDial() {
+				connMutex.RLock()
+				_, connected := connections[id]
+				connMutex.RUnlock()
+				if !connected {
+					dial(id)
 				}
 			}
 		}
 	}
 }
 
-// Key/Value log entry structure (must match C struct)
-type kvLogEntry struct {
-	OpType    int32
-	Key       [256]byte
-	Value     [1024]byte
-	Timestamp int64
-	ClientID  [64]byte
-}
-
-// Check if the data represents a key/value log entry
-func isKeyValueLogEntry(data []byte) bool {
-	// A key/value log entry has a specific minimum size
-	expectedSize := 4 + 256 + 1024 + 8 + 64 // OpType + Key + Value + Timestamp + ClientID
-	return len(data) == expectedSize
-}
-
-// Apply a key/value log entry using C function
-func applyKeyValueLogEntry(data []byte, logIndex uint64) {
-	logInfo("Applying key/value log entry (size=%d, index=%d)", len(data), logIndex)
-
-	// Parse the key/value log entry
-	if len(data) < 4 {
-		logInfo("ERROR - Invalid key/value log entry size")
-		return
-	}
-
-	var kvEntry kvLogEntry
-	if len(data) != int(unsafe.Sizeof(kvEntry)) {
-		logError("key/value log entry size mismatch: expected %d, got %d",
-			unsafe.Sizeof(kvEntry), len(data))
-		return
-	}
-
-	// Copy data to struct
-	copy((*[unsafe.Sizeof(kvEntry)]byte)(unsafe.Pointer(&kvEntry))[:], data)
-
-	// Extract null-terminated strings
-	key := string(bytes.Trim(kvEntry.Key[:], "\x00"))
-	value := string(bytes.Trim(kvEntry.Value[:], "\x00"))
-	clientID := string(bytes.Trim(kvEntry.ClientID[:], "\x00"))
-
-	logInfo("kv operation - type: %d, key: '%s', value: '%s', client: '%s'",
-		kvEntry.OpType, key, value, clientID)
-
-	// Call C function to apply the operation
-	cKey := C.CString(key)
-	cValue := C.CString(value)
-	defer C.free(unsafe.Pointer(cKey))
-	defer C.free(unsafe.Pointer(cValue))
-
-	logInfo("Applying KV operation to store: %s=%s (log_index=%d)", key, value, logIndex)
-}
-
 //export pgraft_go_log_replicate
 func pgraft_go_log_replicate(leaderID C.ulonglong, fromIndex C.ulonglong) C.int {
-	logInfo("pgraft_go_log_replicate called with leaderID=%d, fromIndex=%d", leaderID, fromIndex)
+	debugLog("pgraft_go_log_replicate called with leaderID=%d, fromIndex=%d", leaderID, fromIndex)
 
 	// This function is called when a follower needs to catch up with the leader
 	// The actual replication is handled by the Raft library through the message processing loop
@@ -3305,18 +3840,18 @@ func pgraft_go_log_replicate(leaderID C.ulonglong, fromIndex C.ulonglong) C.int 
 	// Check if we're a follower and the leader ID matches
 	status := raftNode.Status()
 	if status.RaftState != raft.StateFollower {
-		logInfo("pgraft_go_log_replicate: not a follower (state=%d), ignoring replication request", status.RaftState)
+		debugLog("pgraft_go_log_replicate: not a follower (state=%d), ignoring replication request", status.RaftState)
 		return 0
 	}
 
 	if status.Lead != uint64(leaderID) {
-		logInfo("pgraft_go_log_replicate: leader ID mismatch (expected=%d, actual=%d)", leaderID, status.Lead)
+		debugLog("pgraft_go_log_replicate: leader ID mismatch (expected=%d, actual=%d)", leaderID, status.Lead)
 		return 0
 	}
 
 	// The Raft library will handle the actual log replication through its internal mechanisms
 	// We just need to ensure the node is properly connected and processing messages
-	logInfo("pgraft_go_log_replicate: replication request acknowledged, Raft will handle it")
+	debugLog("pgraft_go_log_replicate: replication request acknowledged, Raft will handle it")
 	return 0
 }
 

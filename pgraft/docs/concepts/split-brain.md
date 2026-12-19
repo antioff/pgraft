@@ -74,6 +74,13 @@ Time T2:
   Only one leader remains (term 6)
 ```
 
+Node 1 does not in fact wait for the network to heal. pgraft runs Raft with
+`CheckQuorum`: a leader that has not heard from a majority of the cluster
+within one election timeout steps down on its own. In the example above Node 1
+stops reporting itself as leader about one election timeout after the partition
+begins, well before T2, so a client asking the minority side is told there is
+no leader rather than being pointed at a stale one.
+
 ### 3. Log Completeness
 
 Only nodes with **up-to-date logs** can be elected:
@@ -191,12 +198,12 @@ You can verify split-brain protection yourself:
 # Block Node 3's network
 
 # On Node 1 or 2 (majority partition):
-psql -c "SELECT pgraft_is_leader();"  # One returns true
-psql -c "SELECT pgraft_add_node(4, '127.0.0.1', 7004);"  # Works!
+psql -c "SELECT pgraft.is_leader();"  # One returns true
+psql -c "SELECT pgraft.kv_put('partition-test', 'majority');"  # Works on the leader
 
 # On Node 3 (minority):
-psql -c "SELECT pgraft_is_leader();"  # Returns false
-psql -c "SELECT pgraft_add_node(4, '127.0.0.1', 7004);"  # Fails!
+psql -c "SELECT pgraft.is_leader();"  # Returns false
+psql -c "SELECT pgraft.kv_put('partition-test', 'minority');"  # Fails: not the leader
 ```
 
 ### Test 2: Leader in Minority
@@ -272,7 +279,7 @@ Frequent term changes indicate problems:
 
 ```sql
 -- Monitor term changes
-SELECT pgraft_get_term();
+SELECT pgraft.get_term();
 
 -- If term increases rapidly:
 -- - Network instability

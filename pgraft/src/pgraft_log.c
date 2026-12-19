@@ -9,6 +9,8 @@
  */
 
 #include "postgres.h"
+#include "miscadmin.h"
+#include "storage/lwlock.h"
 #include "storage/shmem.h"
 #include "storage/spin.h"
 #include "utils/elog.h"
@@ -29,7 +31,9 @@ void
 pgraft_log_init_shared_memory(void)
 {
 	bool		found;
-	
+
+	Assert(LWLockHeldByMe(AddinShmemInitLock));
+
 	elog(INFO, "pgraft: initializing log replication shared memory");
 	
 	/* Allocate shared memory */
@@ -44,10 +48,10 @@ pgraft_log_init_shared_memory(void)
 		/* Initialize shared memory */
 		memset(g_log_state, 0, sizeof(pgraft_log_state_t));
 		
-		/* Initialize mutex */
-		SpinLockInit(&g_log_state->mutex);
+		g_log_state->lock = &(GetNamedLWLockTranche("pgraft_log"))[0].lock;
 		
 		/* Initialize default values */
+		g_log_state->log_start = 0;
 		g_log_state->log_size = 0;
 		g_log_state->last_index = 0;
 		g_log_state->commit_index = 0;
@@ -71,50 +75,67 @@ pgraft_log_init_shared_memory(void)
 pgraft_log_state_t *
 pgraft_log_get_shared_memory(void)
 {
+	/* Pure attach; allocation happens once in the shmem startup hook. */
 	if (g_log_state == NULL)
-	{
-		/* Initialize shared memory when first accessed */
-		pgraft_log_init_shared_memory();
-	}
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("pgraft shared memory is not initialized"),
+				 errhint("pgraft must be listed in shared_preload_libraries.")));
+
 	return g_log_state;
 }
 
+/* The i'th entry of the ring, counting from the oldest. */
+#define LOG_ENTRY(state, i) \
+	(&(state)->entries[((state)->log_start + (i)) % PGRAFT_LOG_CAPACITY])
+
 /*
  * Append entry to log
+ *
+ * Returns 0 on success, -1 (with a WARNING) on invalid input.  This runs in
+ * the background worker, so it must not raise ERROR.  The log is bounded:
+ * once it holds PGRAFT_LOG_CAPACITY entries, each append discards the oldest
+ * entry instead of failing.
  */
 int
 pgraft_log_append_entry(int64_t term, const char *data, int32_t data_size)
 {
 	pgraft_log_state_t *state;
 	pgraft_log_entry_t *entry;
+	int64_t		new_index;
+	int64_t		discarded_index = 0;
+	TimestampTz now = GetCurrentTimestamp();
 	
 	state = pgraft_log_get_shared_memory();
-	if (!state)
+	
+	/*
+	 * entry->data is a 1024-byte buffer and we NUL-terminate at
+	 * entry->data[data_size], so the largest payload we can store is 1023
+	 * bytes.  Reject anything that would not leave room for the terminator.
+	 */
+	if (data_size < 0 || data_size >= (int32_t) sizeof(entry->data))
 	{
-		elog(ERROR, "pgraft: failed to get shared memory");
+		elog(WARNING, "pgraft: log entry data size %d exceeds maximum %zu",
+			 data_size, sizeof(((pgraft_log_entry_t *) 0)->data) - 1);
 		return -1;
 	}
 	
-	if (data_size > 1024)
-	{
-		elog(ERROR, "pgraft: data size %d exceeds maximum 1024", data_size);
-		return -1;
-	}
+	LWLockAcquire(state->lock, LW_EXCLUSIVE);
 	
-	SpinLockAcquire(&state->mutex);
-	
-	if (state->log_size >= 1000)
+	if (state->log_size >= PGRAFT_LOG_CAPACITY)
 	{
-		SpinLockRelease(&state->mutex);
-		elog(ERROR, "pgraft: log is full (1000 entries)");
-		return -1;
+		/* Full: reuse the oldest slot. */
+		entry = LOG_ENTRY(state, 0);
+		discarded_index = entry->index;
+		state->log_start = (state->log_start + 1) % PGRAFT_LOG_CAPACITY;
+		state->log_size--;
 	}
 	
 	/* Add new entry */
-	entry = &state->entries[state->log_size];
+	entry = LOG_ENTRY(state, state->log_size);
 	entry->index = state->last_index + 1;
 	entry->term = term;
-	entry->timestamp = GetCurrentTimestamp();
+	entry->timestamp = now;
 	entry->data_size = data_size;
 	entry->committed = 0;
 	entry->applied = 0;
@@ -125,10 +146,15 @@ pgraft_log_append_entry(int64_t term, const char *data, int32_t data_size)
 	
 	state->log_size++;
 	state->last_index = entry->index;
+	new_index = entry->index;
 	
-	SpinLockRelease(&state->mutex);
+	LWLockRelease(state->lock);
 	
-	elog(DEBUG1, "pgraft: Appended entry %lld with term %lld", (long long)entry->index, (long long)term);
+	if (discarded_index > 0)
+		elog(DEBUG1, "pgraft: log full, discarded oldest entry %lld",
+			 (long long) discarded_index);
+	elog(DEBUG1, "pgraft: Appended entry %lld with term %lld",
+		 (long long) new_index, (long long) term);
 	return 0;
 }
 
@@ -148,24 +174,24 @@ pgraft_log_commit_entry(int64_t index)
 		return -1;
 	}
 	
-	SpinLockAcquire(&state->mutex);
+	LWLockAcquire(state->lock, LW_EXCLUSIVE);
 	
 	/* Find and commit entry */
 	for (i = 0; i < state->log_size; i++)
 	{
-		if (state->entries[i].index == index)
+		if (LOG_ENTRY(state, i)->index == index)
 		{
-			state->entries[i].committed = 1;
+			LOG_ENTRY(state, i)->committed = 1;
 			if (index > state->commit_index)
 				state->commit_index = index;
 			state->entries_committed++;
-			SpinLockRelease(&state->mutex);
+			LWLockRelease(state->lock);
 			elog(DEBUG1, "pgraft: Committed entry %lld", (long long)index);
 			return 0;
 		}
 	}
 	
-	SpinLockRelease(&state->mutex);
+	LWLockRelease(state->lock);
 	elog(WARNING, "pgraft: entry %lld not found", (long long)index);
 	return -1;
 }
@@ -182,29 +208,29 @@ pgraft_log_apply_entry(int64_t index)
         return -1;
     }
     
-    SpinLockAcquire(&state->mutex);
+    LWLockAcquire(state->lock, LW_EXCLUSIVE);
     
     /* Find and apply entry */
     for (int i = 0; i < state->log_size; i++) {
-        if (state->entries[i].index == index) {
-            if (!state->entries[i].committed) {
-                SpinLockRelease(&state->mutex);
+        if (LOG_ENTRY(state, i)->index == index) {
+            if (!LOG_ENTRY(state, i)->committed) {
+                LWLockRelease(state->lock);
 			elog(WARNING, "pgraft: cannot apply uncommitted entry %lld", (long long)index);
                 return -1;
             }
             
-            state->entries[i].applied = 1;
+            LOG_ENTRY(state, i)->applied = 1;
             if (index > state->last_applied) {
                 state->last_applied = index;
             }
             state->entries_applied++;
-            SpinLockRelease(&state->mutex);
+            LWLockRelease(state->lock);
 			elog(DEBUG1, "pgraft: Applied entry %lld", (long long)index);
             return 0;
         }
     }
     
-    SpinLockRelease(&state->mutex);
+    LWLockRelease(state->lock);
     elog(WARNING, "pgraft: entry %lld not found", (long long)index);
     return -1;
 }
@@ -221,18 +247,18 @@ pgraft_log_get_entry(int64_t index, pgraft_log_entry_t* entry)
         return -1;
     }
     
-    SpinLockAcquire(&state->mutex);
+    LWLockAcquire(state->lock, LW_SHARED);
     
     /* Find entry */
     for (int i = 0; i < state->log_size; i++) {
-        if (state->entries[i].index == index) {
-            *entry = state->entries[i];
-            SpinLockRelease(&state->mutex);
+        if (LOG_ENTRY(state, i)->index == index) {
+            *entry = *LOG_ENTRY(state, i);
+            LWLockRelease(state->lock);
             return 0;
         }
     }
     
-    SpinLockRelease(&state->mutex);
+    LWLockRelease(state->lock);
     return -1;
 }
 
@@ -248,9 +274,9 @@ pgraft_log_get_last_index(int64_t* last_index)
         return -1;
     }
     
-    SpinLockAcquire(&state->mutex);
+    LWLockAcquire(state->lock, LW_SHARED);
     *last_index = state->last_index;
-    SpinLockRelease(&state->mutex);
+    LWLockRelease(state->lock);
     
     return 0;
 }
@@ -267,9 +293,9 @@ pgraft_log_get_commit_index(int64_t* commit_index)
         return -1;
     }
     
-    SpinLockAcquire(&state->mutex);
+    LWLockAcquire(state->lock, LW_SHARED);
     *commit_index = state->commit_index;
-    SpinLockRelease(&state->mutex);
+    LWLockRelease(state->lock);
     
     return 0;
 }
@@ -286,9 +312,9 @@ pgraft_log_get_last_applied(int64_t* last_applied)
         return -1;
     }
     
-    SpinLockAcquire(&state->mutex);
+    LWLockAcquire(state->lock, LW_SHARED);
     *last_applied = state->last_applied;
-    SpinLockRelease(&state->mutex);
+    LWLockRelease(state->lock);
     
     return 0;
 }
@@ -311,19 +337,19 @@ pgraft_log_replicate_to_node(int32_t node_id, int64_t from_index)
     
     elog(DEBUG1, "pgraft: Replicating to node %d from index %lld", node_id, (long long)from_index);
     
-    SpinLockAcquire(&state->mutex);
+    LWLockAcquire(state->lock, LW_EXCLUSIVE);
     
     /* Find entries to replicate */
     
     for (i = 0; i < state->log_size; i++) {
-        if (state->entries[i].index >= from_index) {
+        if (LOG_ENTRY(state, i)->index >= from_index) {
             entries_to_replicate++;
         }
     }
     
     state->entries_replicated += entries_to_replicate;
     
-    SpinLockRelease(&state->mutex);
+    LWLockRelease(state->lock);
     
     elog(DEBUG1, "pgraft: Replicated %d entries to node %d", entries_to_replicate, node_id);
     return 0;
@@ -384,18 +410,25 @@ pgraft_log_sync_with_leader(void)
  * Get log statistics
  */
 int
-pgraft_log_get_statistics(pgraft_log_state_t* stats)
+pgraft_log_get_statistics(pgraft_log_stats_t* stats)
 {
     pgraft_log_state_t *state = pgraft_log_get_shared_memory();
-    if (!state || !stats) {
-        elog(ERROR, "pgraft: invalid parameters");
+
+    if (!stats)
         return -1;
-    }
-    
-    SpinLockAcquire(&state->mutex);
-    *stats = *state;
-    SpinLockRelease(&state->mutex);
-    
+
+    /* Copy just the counters, not the (megabyte-sized) entry array. */
+    LWLockAcquire(state->lock, LW_SHARED);
+    stats->log_size = state->log_size;
+    stats->last_index = state->last_index;
+    stats->commit_index = state->commit_index;
+    stats->last_applied = state->last_applied;
+    stats->entries_replicated = state->entries_replicated;
+    stats->entries_committed = state->entries_committed;
+    stats->entries_applied = state->entries_applied;
+    stats->replication_errors = state->replication_errors;
+    LWLockRelease(state->lock);
+
     return 0;
 }
 
@@ -411,7 +444,7 @@ pgraft_log_get_replication_status(char* status, size_t status_size)
         return -1;
     }
     
-    SpinLockAcquire(&state->mutex);
+    LWLockAcquire(state->lock, LW_SHARED);
     
     snprintf(status, status_size, 
              "Log Size: %d, Last Index: %lld, Commit Index: %lld, Last Applied: %lld, "
@@ -420,45 +453,37 @@ pgraft_log_get_replication_status(char* status, size_t status_size)
              (long long)state->entries_replicated, (long long)state->entries_committed, 
              (long long)state->entries_applied, (long long)state->replication_errors);
     
-    SpinLockRelease(&state->mutex);
+    LWLockRelease(state->lock);
     
     return 0;
 }
 
 /*
  * Cleanup old log entries
+ *
+ * Indexes increase from the oldest entry to the newest, so the entries to
+ * remove are always a prefix of the ring.
  */
 void
 pgraft_log_cleanup_old_entries(int64_t before_index)
 {
     pgraft_log_state_t *state;
     int removed = 0;
-    int i;
-    int j;
     
     state = pgraft_log_get_shared_memory();
-    if (!state) {
-        return;
+    
+    LWLockAcquire(state->lock, LW_EXCLUSIVE);
+    
+    while (state->log_size > 0 && LOG_ENTRY(state, 0)->index < before_index) {
+        state->log_start = (state->log_start + 1) % PGRAFT_LOG_CAPACITY;
+        state->log_size--;
+        removed++;
     }
     
-    SpinLockAcquire(&state->mutex);
-    
-    for (i = 0; i < state->log_size; i++) {
-        if (state->entries[i].index < before_index) {
-            /* Shift remaining entries */
-            for (j = i; j < state->log_size - 1; j++) {
-                state->entries[j] = state->entries[j + 1];
-            }
-            state->log_size--;
-            removed++;
-            i--; /* Check the same index again */
-        }
-    }
-    
-    SpinLockRelease(&state->mutex);
+    LWLockRelease(state->lock);
     
     if (removed > 0) {
-		elog(INFO, "pgraft: removed %d old entries before index %lld", removed, (long long)before_index);
+		elog(DEBUG1, "pgraft: removed %d old entries before index %lld", removed, (long long)before_index);
     }
 }
 
@@ -473,8 +498,9 @@ pgraft_log_reset(void)
         return;
     }
     
-    SpinLockAcquire(&state->mutex);
+    LWLockAcquire(state->lock, LW_EXCLUSIVE);
     
+    state->log_start = 0;
     state->log_size = 0;
     state->last_index = 0;
     state->commit_index = 0;
@@ -484,7 +510,7 @@ pgraft_log_reset(void)
     state->entries_applied = 0;
     state->replication_errors = 0;
     
-    SpinLockRelease(&state->mutex);
+    LWLockRelease(state->lock);
     
     elog(INFO, "pgraft: log reset completed");
 }

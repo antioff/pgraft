@@ -18,13 +18,19 @@
 #include "utils/typcache.h"
 #include "utils/tuplestore.h"
 #include "utils/guc.h"
+#include "miscadmin.h"
+#include "storage/spin.h"
+#include "storage/latch.h"
+#include "utils/timestamp.h"
 
+#include "../include/pgraft.h"
 #include "../include/pgraft_sql.h"
 #include "../include/pgraft_core.h"
 #include "../include/pgraft_go.h"
 #include "../include/pgraft_state.h"
 #include "../include/pgraft_log.h"
 #include "../include/pgraft_guc.h"
+#include "../include/pgraft_json.h"
 
 /* Function info macros for core functions */
 PG_FUNCTION_INFO_V1(pgraft_init);
@@ -38,6 +44,8 @@ PG_FUNCTION_INFO_V1(pgraft_get_term);
 PG_FUNCTION_INFO_V1(pgraft_is_leader);
 PG_FUNCTION_INFO_V1(pgraft_get_worker_state);
 PG_FUNCTION_INFO_V1(pgraft_get_queue_status);
+PG_FUNCTION_INFO_V1(pgraft_get_command_status_sql);
+PG_FUNCTION_INFO_V1(pgraft_get_apply_queue_stats);
 PG_FUNCTION_INFO_V1(pgraft_get_version);
 PG_FUNCTION_INFO_V1(pgraft_test);
 PG_FUNCTION_INFO_V1(pgraft_set_debug);
@@ -73,9 +81,21 @@ pgraft_init_from_gucs(void)
 	int			result;
 	int			i;
 	
+	/*
+	 * Raft runs only in the pgraft background worker.  A raft node started
+	 * anywhere else would share the worker's member name, node ID, data
+	 * directory and peer port, giving the cluster two voters with one
+	 * identity.  pgraft_go_is_initialized() below cannot catch that, because
+	 * it only knows about the Go library loaded into the calling process.
+	 */
+	if (MyBackendType != B_BG_WORKER)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("pgraft: raft can only be initialized by the pgraft background worker")));
+
 	elog(LOG, "pgraft_init_from_gucs: initializing raft with etcd-style configuration");
-	
-	/* Check if already initialized (background worker may have already done this) */
+
+	/* Check if already initialized in this process */
 	if (pgraft_go_is_initialized())
 	{
 		elog(LOG, "pgraft_init_from_gucs: raft already initialized, skipping");
@@ -86,22 +106,22 @@ pgraft_init_from_gucs(void)
 	memset(&config, 0, sizeof(pgraft_go_config_t));
 	
 	/* Get basic configuration from etcd-compatible GUCs */
-	config.name = name;
-	config.initial_cluster_state = (strcmp(initial_cluster_state, "new") == 0) ? 1 : 0;
+	config.name = pgraft_guc_name;
+	config.initial_cluster_state = (strcmp(pgraft_guc_initial_cluster_state, "new") == 0) ? 1 : 0;
 	
-	/* Set node_id to 1 as default - the Go layer will assign proper Raft IDs based on initial_cluster order */
+	/* Set node_id to 1 as default - the Go layer will assign proper Raft IDs based on pgraft_guc_initial_cluster order */
 	config.node_id = 1;
 	
-	/* Parse initial_cluster into structured array */
-	elog(INFO, "pgraft_init: parsing initial_cluster='%s', name='%s'", 
-		 initial_cluster ? initial_cluster : "(null)", 
-		 name ? name : "(null)");
+	/* Parse pgraft_guc_initial_cluster into structured array */
+	elog(INFO, "pgraft_init: parsing pgraft_guc_initial_cluster='%s', pgraft_guc_name='%s'", 
+		 pgraft_guc_initial_cluster ? pgraft_guc_initial_cluster : "(null)", 
+		 pgraft_guc_name ? pgraft_guc_name : "(null)");
 	
-	pgraft_parse_initial_cluster(initial_cluster, &cluster_members, &cluster_member_count);
+	pgraft_parse_initial_cluster(pgraft_guc_initial_cluster, &cluster_members, &cluster_member_count);
 	
 	if (cluster_member_count == 0)
 	{
-		elog(ERROR, "pgraft: no cluster members found in initial_cluster");
+		elog(ERROR, "pgraft: no cluster members found in pgraft_guc_initial_cluster");
 		return -1;
 	}
 	
@@ -129,72 +149,72 @@ pgraft_init_from_gucs(void)
 	config.cluster_members = go_members;
 	config.cluster_member_count = cluster_member_count;
 	
-	/* Parse listen_peer_urls into host/port */
-	if (!pgraft_parse_url(listen_peer_urls, &config.listen_peer_host, &config.listen_peer_port))
+	/* Parse pgraft_guc_listen_peer_urls into host/port */
+	if (!pgraft_parse_url(pgraft_guc_listen_peer_urls, &config.listen_peer_host, &config.listen_peer_port))
 	{
-		elog(ERROR, "pgraft: failed to parse listen_peer_urls: %s", listen_peer_urls);
+		elog(ERROR, "pgraft: failed to parse pgraft_guc_listen_peer_urls: %s", pgraft_guc_listen_peer_urls);
 		return -1;
 	}
 	
-	/* Parse listen_client_urls into host/port */
-	if (listen_client_urls && strlen(listen_client_urls) > 0)
+	/* Parse pgraft_guc_listen_client_urls into host/port */
+	if (pgraft_guc_listen_client_urls && strlen(pgraft_guc_listen_client_urls) > 0)
 	{
-		if (!pgraft_parse_url(listen_client_urls, &config.listen_client_host, &config.listen_client_port))
+		if (!pgraft_parse_url(pgraft_guc_listen_client_urls, &config.listen_client_host, &config.listen_client_port))
 		{
-			elog(WARNING, "pgraft: failed to parse listen_client_urls: %s", listen_client_urls);
+			elog(WARNING, "pgraft: failed to parse pgraft_guc_listen_client_urls: %s", pgraft_guc_listen_client_urls);
 		}
 	}
 	
-	/* Parse advertise_client_urls into host/port */
-	if (advertise_client_urls && strlen(advertise_client_urls) > 0)
+	/* Parse pgraft_guc_advertise_client_urls into host/port */
+	if (pgraft_guc_advertise_client_urls && strlen(pgraft_guc_advertise_client_urls) > 0)
 	{
-		if (!pgraft_parse_url(advertise_client_urls, &config.advertise_client_host, &config.advertise_client_port))
+		if (!pgraft_parse_url(pgraft_guc_advertise_client_urls, &config.advertise_client_host, &config.advertise_client_port))
 		{
-			elog(WARNING, "pgraft: failed to parse advertise_client_urls: %s", advertise_client_urls);
+			elog(WARNING, "pgraft: failed to parse pgraft_guc_advertise_client_urls: %s", pgraft_guc_advertise_client_urls);
 		}
 	}
 	
-	/* Parse initial_advertise_peer_urls into host/port */
-	if (initial_advertise_peer_urls && strlen(initial_advertise_peer_urls) > 0)
+	/* Parse pgraft_guc_initial_advertise_peer_urls into host/port */
+	if (pgraft_guc_initial_advertise_peer_urls && strlen(pgraft_guc_initial_advertise_peer_urls) > 0)
 	{
-		if (!pgraft_parse_url(initial_advertise_peer_urls, &config.initial_advertise_peer_host, &config.initial_advertise_peer_port))
+		if (!pgraft_parse_url(pgraft_guc_initial_advertise_peer_urls, &config.initial_advertise_peer_host, &config.initial_advertise_peer_port))
 		{
-			elog(WARNING, "pgraft: failed to parse initial_advertise_peer_urls: %s", initial_advertise_peer_urls);
+			elog(WARNING, "pgraft: failed to parse pgraft_guc_initial_advertise_peer_urls: %s", pgraft_guc_initial_advertise_peer_urls);
 		}
 	}
 	
-	config.election_timeout = election_timeout;
-	config.heartbeat_interval = heartbeat_interval;
-	config.snapshot_interval = snapshot_count;
-	config.quota_backend_bytes = quota_backend_bytes;
-	config.max_request_bytes = max_request_bytes;
-	config.max_snapshots = max_snapshots;
-	config.max_wals = max_wals;
-	config.auto_compaction_retention = atoi(auto_compaction_retention);
-	config.auto_compaction_mode = (strcmp(auto_compaction_mode, "periodic") == 0) ? 1 : 0;
-	config.compaction_batch_limit = compaction_batch_limit;
+	config.election_timeout = pgraft_guc_election_timeout;
+	config.heartbeat_interval = pgraft_guc_heartbeat_interval;
+	config.snapshot_interval = pgraft_guc_snapshot_count;
+	config.quota_backend_bytes = pgraft_guc_quota_backend_bytes;
+	config.max_request_bytes = pgraft_guc_max_request_bytes;
+	config.max_snapshots = pgraft_guc_max_snapshots;
+	config.max_wals = pgraft_guc_max_wals;
+	config.auto_compaction_retention = atoi(pgraft_guc_auto_compaction_retention);
+	config.auto_compaction_mode = (strcmp(pgraft_guc_auto_compaction_mode, "periodic") == 0) ? 1 : 0;
+	config.compaction_batch_limit = pgraft_guc_compaction_batch_limit;
 	
-	config.log_level = log_level;
-	config.log_outputs = log_outputs;
-	config.log_package_levels = log_package_levels;
+	config.log_level = pgraft_guc_log_level;
+	config.log_outputs = pgraft_guc_log_outputs;
+	config.log_package_levels = pgraft_guc_log_package_levels;
 	
-	config.client_cert_auth = client_cert_auth ? 1 : 0;
-	config.trusted_ca_file = trusted_ca_file;
-	config.cert_file = cert_file;
-	config.key_file = key_file;
-	config.client_cert_file = client_cert_file;
-	config.client_key_file = client_key_file;
-	config.peer_trusted_ca_file = peer_trusted_ca_file;
-	config.peer_cert_file = peer_cert_file;
-	config.peer_key_file = peer_key_file;
-	config.peer_client_cert_auth = peer_client_cert_auth ? 1 : 0;
-	config.peer_cert_allowed_cn = peer_cert_allowed_cn;
-	config.peer_cert_allowed_hostname = peer_cert_allowed_hostname ? 1 : 0;
-	config.cipher_suites = cipher_suites;
-	config.cors = cors;
-	config.host_whitelist = host_whitelist;
-	config.listen_metrics_urls = listen_metrics_urls;
-	config.metrics = metrics;
+	config.client_cert_auth = pgraft_guc_client_cert_auth ? 1 : 0;
+	config.trusted_ca_file = pgraft_guc_trusted_ca_file;
+	config.cert_file = pgraft_guc_cert_file;
+	config.key_file = pgraft_guc_key_file;
+	config.client_cert_file = pgraft_guc_client_cert_file;
+	config.client_key_file = pgraft_guc_client_key_file;
+	config.peer_trusted_ca_file = pgraft_guc_peer_trusted_ca_file;
+	config.peer_cert_file = pgraft_guc_peer_cert_file;
+	config.peer_key_file = pgraft_guc_peer_key_file;
+	config.peer_client_cert_auth = pgraft_guc_peer_client_cert_auth ? 1 : 0;
+	config.peer_cert_allowed_cn = pgraft_guc_peer_cert_allowed_cn;
+	config.peer_cert_allowed_hostname = pgraft_guc_peer_cert_allowed_hostname ? 1 : 0;
+	config.cipher_suites = pgraft_guc_cipher_suites;
+	config.cors = pgraft_guc_cors;
+	config.host_whitelist = pgraft_guc_host_whitelist;
+	config.listen_metrics_urls = pgraft_guc_listen_metrics_urls;
+	config.metrics = pgraft_guc_metrics;
 	
 	
 	config.max_log_entries = pgraft_max_log_entries;
@@ -202,34 +222,34 @@ pgraft_init_from_gucs(void)
 	config.max_batch_delay = pgraft_max_batch_delay;
 	
 	/* Use etcd-compatible GUC variables */
-	cluster_id = initial_cluster_token;
+	cluster_id = pgraft_guc_initial_cluster_token;
 	if (!cluster_id || strlen(cluster_id) == 0) {
-		elog(ERROR, "pgraft: initial_cluster_token must be set");
+		elog(ERROR, "pgraft: pgraft_guc_initial_cluster_token must be set");
 		return -1;
 	}
 	config.cluster_id = cluster_id;
 	
 	/* Use etcd-compatible data directory */
-	if (!data_dir || strlen(data_dir) == 0)
+	if (!pgraft_guc_data_dir || strlen(pgraft_guc_data_dir) == 0)
 	{
-		/* Use node name for default data directory (etcd-style) */
-		config.data_dir = psprintf("/tmp/pgraft/%s", name ? name : "node");
+		/* Use node pgraft_guc_name for default data directory (etcd-style) */
+		config.data_dir = psprintf("/tmp/pgraft/%s", pgraft_guc_name ? pgraft_guc_name : "node");
 	}
 	else
 	{
-		config.data_dir = data_dir;
+		config.data_dir = pgraft_guc_data_dir;
 	}
 	
 	/* Validate that we have parsed peer URLs */
 	if (!config.listen_peer_host || strlen(config.listen_peer_host) == 0)
 	{
-		elog(ERROR, "pgraft: listen_peer_urls must be set and valid");
+		elog(ERROR, "pgraft: pgraft_guc_listen_peer_urls must be set and valid");
 		return -1;
 	}
 	
 	if (config.listen_peer_port < 1024 || config.listen_peer_port > 65535)
 	{
-		elog(ERROR, "pgraft: listen_peer_urls port must be between 1024 and 65535 (got %d)", config.listen_peer_port);
+		elog(ERROR, "pgraft: pgraft_guc_listen_peer_urls port must be between 1024 and 65535 (got %d)", config.listen_peer_port);
 		return -1;
 	}
 	
@@ -272,138 +292,211 @@ pgraft_init_from_gucs(void)
 }
 
 /*
- * SQL wrapper for pgraft_init() - just calls the internal init function
+ * pgraft.init()
+ *
+ * Kept for compatibility only.  Raft is started by the pgraft background
+ * worker from the pgraft.* settings as soon as the server starts; there is
+ * nothing for a SQL session to initialize, and it must not try: a raft node
+ * started in this process would join the cluster as a second member with the
+ * worker's identity.  So this only reports whether the worker has brought
+ * raft up on this node.
  */
 Datum
 pgraft_init(PG_FUNCTION_ARGS)
 {
-	int result;
-	
-	elog(LOG, "pgraft_init: SQL function called");
-	result = pgraft_init_from_gucs();
-	
-	if (result != 0)
-	{
-		elog(WARNING, "pgraft_init: initialization failed");
-		PG_RETURN_BOOL(false);
-	}
-	
-	elog(LOG, "pgraft_init: initialization successful");
-    PG_RETURN_BOOL(true);
+	pgraft_worker_state_t *worker_state;
+	pgraft_cluster_t *cluster;
+	bool		running;
+	bool		initialized;
+
+	worker_state = pgraft_worker_get_state();
+	cluster = pgraft_core_get_shared_memory();
+
+	running = (worker_state->status == WORKER_STATUS_RUNNING);
+
+	SpinLockAcquire(&cluster->mutex);
+	initialized = cluster->initialized;
+	SpinLockRelease(&cluster->mutex);
+
+	if (running && initialized)
+		PG_RETURN_BOOL(true);
+
+	ereport(NOTICE,
+			(errmsg("pgraft: raft has not been initialized by the background worker yet"),
+			 errhint("Raft is started automatically by the pgraft background worker; "
+					 "check pgraft.get_worker_state() and the server log.")));
+	PG_RETURN_BOOL(false);
 }
 
 /*
- * Initialize pgraft using GUC variables (parameterless version)
+ * Older entry point for pgraft.init(); behaves exactly the same and never
+ * starts raft in the calling process.
  */
 Datum
 pgraft_init_guc(PG_FUNCTION_ARGS)
 {
-	/* Same as pgraft_init but uses GUC variables */
 	return pgraft_init(fcinfo);
 }
 
 /*
- * Add node to cluster (leader-only operation)
- * 
- * This operation MUST be performed on the leader node.
- * The configuration change will automatically propagate to all nodes
- * through the raft consensus log.
+ * How long add_node() and remove_node() wait for the background worker to
+ * report the outcome.  The worker itself gives up on a configuration change
+ * after about fifteen seconds, so this leaves room for the change to be
+ * picked up from the queue as well.
+ */
+#define PGRAFT_MEMBERSHIP_WAIT_TIMEOUT_MS	30000
+#define PGRAFT_MEMBERSHIP_WAIT_POLL_MS		50
+
+typedef enum
+{
+	MEMBERSHIP_APPLIED,
+	MEMBERSHIP_FAILED,
+	MEMBERSHIP_UNKNOWN
+} membership_outcome;
+
+/*
+ * Hand a membership change to the background worker, which alone runs raft,
+ * and wait until it reports the outcome.  Raises ERROR if this node is not
+ * the leader or the command cannot be queued.
+ */
+static membership_outcome
+pgraft_run_membership_change(COMMAND_TYPE type, int node_id,
+							 const char *address, int port)
+{
+	static uint64 call_counter = 0;
+	char		client_id[64];
+	pgraft_command_t cmd;
+	TimestampTz deadline;
+
+	if (!pgraft_core_is_leader())
+	{
+		int64_t		leader_id = pgraft_core_get_leader_id();
+
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("pgraft: membership changes are only allowed on the leader node"),
+				 leader_id > 0 ?
+				 errdetail("The current leader is node %lld.", (long long) leader_id) :
+				 errdetail("No leader is known yet.")));
+	}
+
+	snprintf(client_id, sizeof(client_id), "pg_%d_m" UINT64_FORMAT,
+			 MyProcPid, ++call_counter);
+
+	if (!pgraft_queue_command(type, node_id, address, port, NULL, client_id))
+		ereport(ERROR,
+				(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
+				 errmsg("pgraft: could not queue the membership change"),
+				 errhint("The command queue is full; try again later.")));
+
+	deadline = TimestampTzPlusMilliseconds(GetCurrentTimestamp(),
+										   PGRAFT_MEMBERSHIP_WAIT_TIMEOUT_MS);
+	for (;;)
+	{
+		CHECK_FOR_INTERRUPTS();
+
+		if (pgraft_find_command_by_client_id(client_id, &cmd))
+		{
+			if (cmd.status == COMMAND_STATUS_APPLIED)
+				return MEMBERSHIP_APPLIED;
+			if (cmd.status == COMMAND_STATUS_FAILED)
+			{
+				ereport(WARNING,
+						(errmsg("pgraft: %s", cmd.error_message),
+						 errhint("See the server log for the reason.")));
+				return MEMBERSHIP_FAILED;
+			}
+		}
+
+		if (GetCurrentTimestamp() >= deadline)
+		{
+			ereport(WARNING,
+					(errmsg("pgraft: membership change for node %d was not confirmed within %d ms",
+							node_id, PGRAFT_MEMBERSHIP_WAIT_TIMEOUT_MS),
+					 errdetail("It may still take effect later."),
+					 errhint("Check pgraft.command_status for client_id \"%s\".",
+							 client_id)));
+			return MEMBERSHIP_UNKNOWN;
+		}
+
+		(void) WaitLatch(MyLatch,
+						 WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+						 PGRAFT_MEMBERSHIP_WAIT_POLL_MS,
+						 pgraft_wait_event_membership_change());
+		ResetLatch(MyLatch);
+	}
+}
+
+/*
+ * Add a node to the cluster.  Must be run on the leader; the change reaches
+ * every other node through the raft log.  Returns true once the change has
+ * been applied, false if it failed, and NULL if no outcome was reported in
+ * time.
  */
 Datum
 pgraft_add_node(PG_FUNCTION_ARGS)
 {
-	int32_t		node_id;
-	text	   *address_text;
-	int32_t		port;
+	int32		node_id;
 	char	   *address;
-	pgraft_go_add_peer_func add_peer_func;
-	int			result;
-	int			leader_status;
-	
+	int32		port;
+	membership_outcome outcome;
+
+	/* Declared STRICT; guard anyway in case of an older declaration. */
+	if (PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_ARGISNULL(2))
+		PG_RETURN_NULL();
+
 	node_id = PG_GETARG_INT32(0);
-	address_text = PG_GETARG_TEXT_PP(1);
+	address = text_to_cstring(PG_GETARG_TEXT_PP(1));
 	port = PG_GETARG_INT32(2);
-	
-	address = text_to_cstring(address_text);
-	
-	/* Validate parameters */
-	if (node_id < 1 || node_id > 1000) {
-		elog(ERROR, "pgraft: invalid node_id %d, must be between 1 and 1000", node_id);
-		return -1;
-	}
-	
-	if (!address || strlen(address) == 0) {
-		elog(ERROR, "pgraft: address cannot be empty");
-		return -1;
-	}
-	
-	if (port < 1024 || port > 65535) {
-		elog(ERROR, "pgraft: invalid port %d, must be between 1024 and 65535", port);
-		return -1;
-	}
-	
-	/* Check if Go library is loaded */
-	if (!pgraft_go_is_loaded()) {
-		elog(ERROR, "pgraft: go library not loaded. Initialize cluster first with pgraft_init()");
-		return -1;
-	}
-	
-	leader_status = pgraft_go_is_leader();
-	if (leader_status < 0)
-	{
-		elog(ERROR, "pgraft: cannot add node - raft consensus not ready");
-		return -1;
-	}
-	if (leader_status == 0)
-	{
-		elog(ERROR, "pgraft: cannot add node - this node is not the leader");
-		return -1;
-	}
-	
-	add_peer_func = pgraft_go_get_add_peer_func();
-	if (add_peer_func == NULL)
-	{
-		elog(ERROR, "pgraft: failed to get add_peer function");
-		return -1;
-	}
-	
-	result = add_peer_func(node_id, address, port);
-	if (result != 0)
-	{
-		elog(ERROR, "pgraft: failed to add node %d", node_id);
-		return -1;
-	}
-    return 0;
+
+	if (node_id < 1 || node_id > 1000)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("pgraft: invalid node_id %d, must be between 1 and 1000", node_id)));
+	if (address[0] == '\0')
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("pgraft: address cannot be empty")));
+	if (strlen(address) >= sizeof(((pgraft_command_t *) NULL)->address))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("pgraft: address is too long")));
+	if (port < 1024 || port > 65535)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("pgraft: invalid port %d, must be between 1024 and 65535", port)));
+
+	outcome = pgraft_run_membership_change(COMMAND_ADD_NODE, node_id, address, port);
+	pfree(address);
+
+	if (outcome == MEMBERSHIP_UNKNOWN)
+		PG_RETURN_NULL();
+	PG_RETURN_BOOL(outcome == MEMBERSHIP_APPLIED);
 }
 
 /*
- * Remove node from cluster
+ * Remove a node from the cluster.  Same rules and results as add_node().
  */
 Datum
 pgraft_remove_node(PG_FUNCTION_ARGS)
 {
-	int32_t node_id;
-	pgraft_go_remove_peer_func remove_peer_func;
-	
+	int32		node_id;
+	membership_outcome outcome;
+
+	if (PG_ARGISNULL(0))
+		PG_RETURN_NULL();
+
 	node_id = PG_GETARG_INT32(0);
-	
-	if (pgraft_core_remove_node(node_id) != 0)
-	{
-		elog(ERROR, "pgraft: failed to remove node from core system");
-        return -1;
-    }
-    
-	if (pgraft_go_is_loaded())
-	{
-		remove_peer_func = pgraft_go_get_remove_peer_func();
-		if (remove_peer_func && remove_peer_func(node_id) != 0)
-		{
-			elog(ERROR, "pgraft: failed to remove node from Go library");
-            return -1;
-        }
-    }
-    
-    return 0;
+	if (node_id < 1 || node_id > 1000)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("pgraft: invalid node_id %d, must be between 1 and 1000", node_id)));
+
+	outcome = pgraft_run_membership_change(COMMAND_REMOVE_NODE, node_id, NULL, 0);
+
+	if (outcome == MEMBERSHIP_UNKNOWN)
+		PG_RETURN_NULL();
+	PG_RETURN_BOOL(outcome == MEMBERSHIP_APPLIED);
 }
 
 
@@ -497,19 +590,14 @@ pgraft_get_nodes_table(PG_FUNCTION_ARGS)
 		bool		nulls[4];
 		HeapTuple	tuple;
 		
-		/* Extract host and port from address "host:port" */
-		char *address_copy = pstrdup(node->address);
-		char *colon = strchr(address_copy, ':');
-		int port = 0;
-		if (colon)
-		{
-			*colon = '\0';
-			port = atoi(colon + 1);
-		}
-		
+		/*
+		 * The node list parser has already split "host:port" into address
+		 * and port.  Splitting the address again at its first colon threw
+		 * the port away (always 0) and cut IPv6 addresses short.
+		 */
 		values[0] = Int32GetDatum(node->id);
-		values[1] = CStringGetTextDatum(address_copy);
-		values[2] = Int32GetDatum(port);
+		values[1] = CStringGetTextDatum(node->address);
+		values[2] = Int32GetDatum(node->port);
 		values[3] = BoolGetDatum(cluster_state.leader_id == (int64_t)node->id);
 		
 		memset(nulls, 0, sizeof(nulls));
@@ -517,8 +605,6 @@ pgraft_get_nodes_table(PG_FUNCTION_ARGS)
 		tuple = heap_form_tuple(tupdesc, values, nulls);
 		tuplestore_puttuple(tupstore, tuple);
 		heap_freetuple(tuple);
-		
-		pfree(address_copy);
 	}
 	
 	/* clean up and return the tuplestore */
@@ -533,7 +619,7 @@ pgraft_get_leader(PG_FUNCTION_ARGS)
 {
 	pgraft_cluster_t cluster_state;
 	int64_t leader_id = 0;
-	int32_t term = 0;
+	int64_t term = 0;
 	int64_t node_id = 0;
 	
 	/* Try shared memory first */
@@ -558,16 +644,16 @@ Datum
 pgraft_get_term(PG_FUNCTION_ARGS)
 {
 	pgraft_cluster_t cluster_state;
-	int32_t term;
+	int64_t term;
 	
 	term = 0;
 	
 	if (pgraft_core_get_cluster_state(&cluster_state) == 0)
 	{
-		term = (int32_t)cluster_state.current_term;
+		term = cluster_state.current_term;
 	}
 	
-	PG_RETURN_INT32(term);
+	PG_RETURN_INT64(term);
 }
 
 /*
@@ -576,22 +662,13 @@ pgraft_get_term(PG_FUNCTION_ARGS)
 Datum
 pgraft_is_leader(PG_FUNCTION_ARGS)
 {
-	pgraft_cluster_t cluster_state;
-	pgraft_worker_state_t *worker_state;
-	bool is_leader;
-	
-	is_leader = false;
-	
-	if (pgraft_core_get_cluster_state(&cluster_state) == 0)
-	{
-		worker_state = pgraft_worker_get_state();
-		if (worker_state)
-		{
-			is_leader = (cluster_state.leader_id == (int64_t)worker_state->node_id);
-		}
-	}
-	
-	PG_RETURN_BOOL(is_leader);
+	/*
+	 * pgraft_core_is_leader() reports false while no leader is known.  This
+	 * used to compare the cluster's leader_id with the worker's node_id
+	 * directly, and before raft had started both were 0, so every node
+	 * claimed to be the leader.
+	 */
+	PG_RETURN_BOOL(pgraft_core_is_leader());
 }
 
 /*
@@ -645,7 +722,7 @@ pgraft_get_version(PG_FUNCTION_ARGS)
         }
     }
     
-    PG_RETURN_TEXT_P(cstring_to_text("pgraft-1.0.0"));
+    PG_RETURN_TEXT_P(cstring_to_text("pgraft-" PGRAFT_VERSION));
 }
 
 /*
@@ -657,11 +734,11 @@ pgraft_test(PG_FUNCTION_ARGS)
     if (pgraft_go_is_loaded()) {
         pgraft_go_test_func test_func = pgraft_go_get_test_func();
         if (test_func && test_func() == 0) {
-            return 0;
+            PG_RETURN_BOOL(true);
         }
     }
-    
-    return -1;
+
+    PG_RETURN_BOOL(false);
 }
 
 /*
@@ -678,8 +755,8 @@ pgraft_set_debug(PG_FUNCTION_ARGS)
             set_debug_func(debug_enabled ? 1 : 0);
         }
     }
-    
-    return 0;
+
+    PG_RETURN_BOOL(true);
 }
 
 /*
@@ -692,18 +769,35 @@ pgraft_set_debug(PG_FUNCTION_ARGS)
 Datum
 pgraft_log_append(PG_FUNCTION_ARGS)
 {
-    int64_t term = PG_GETARG_INT64(0);
-    text *data_text = PG_GETARG_TEXT_PP(1);
-    char *data = text_to_cstring(data_text);
+    int64_t term;
+    text *data_text;
+    char *data;
     
+    /* Declared STRICT; guard anyway in case of an older declaration. */
+    if (PG_ARGISNULL(0) || PG_ARGISNULL(1))
+        PG_RETURN_NULL();
     
+    term = PG_GETARG_INT64(0);
+    data_text = PG_GETARG_TEXT_PP(1);
+    data = text_to_cstring(data_text);
+
+    /*
+     * The queued command and the log entry both hold at most 1023 bytes;
+     * reject longer data here rather than truncating it silently.
+     */
+    if (strlen(data) >= sizeof(((pgraft_log_entry_t *) 0)->data))
+        ereport(ERROR,
+                (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+                 errmsg("pgraft: log entry data is too long (%zu bytes, maximum %zu)",
+                        strlen(data), sizeof(((pgraft_log_entry_t *) 0)->data) - 1)));
+
     /* Queue LOG_APPEND command for worker to process */
     if (!pgraft_queue_log_command(COMMAND_LOG_APPEND, data, (int)term)) {
         elog(ERROR, "pgraft: failed to queue LOG_APPEND command");
-        return -1;
+        PG_RETURN_BOOL(false);
     }
-    
-    return 0;
+
+    PG_RETURN_BOOL(true);
 }
 
 /*
@@ -718,10 +812,10 @@ pgraft_log_commit(PG_FUNCTION_ARGS)
     /* Queue LOG_COMMIT command for worker to process */
     if (!pgraft_queue_log_command(COMMAND_LOG_COMMIT, NULL, (int)index)) {
         elog(ERROR, "pgraft: failed to queue LOG_COMMIT command");
-        return -1;
+        PG_RETURN_BOOL(false);
     }
-    
-    return 0;
+
+    PG_RETURN_BOOL(true);
 }
 
 /*
@@ -736,10 +830,10 @@ pgraft_log_apply(PG_FUNCTION_ARGS)
     /* Queue LOG_APPLY command for worker to process */
     if (!pgraft_queue_log_command(COMMAND_LOG_APPLY, NULL, (int)index)) {
         elog(ERROR, "pgraft: failed to queue LOG_APPLY command");
-        return -1;
+        PG_RETURN_BOOL(false);
     }
-    
-    return 0;
+
+    PG_RETURN_BOOL(true);
 }
 
 /*
@@ -772,7 +866,7 @@ pgraft_log_get_entry_sql(PG_FUNCTION_ARGS)
 Datum
 pgraft_log_get_stats_table(PG_FUNCTION_ARGS)
 {
-    pgraft_log_state_t stats;
+    pgraft_log_stats_t stats;
     TupleDesc	tupdesc;
     Datum		values[8];
     bool		nulls[8];
@@ -812,7 +906,7 @@ pgraft_log_get_stats_table(PG_FUNCTION_ARGS)
 Datum
 pgraft_log_get_replication_status_table(PG_FUNCTION_ARGS)
 {
-    pgraft_log_state_t stats;
+    pgraft_log_stats_t stats;
     TupleDesc	tupdesc;
     Datum		values[8];
     bool		nulls[8];
@@ -880,32 +974,58 @@ pgraft_get_queue_status(PG_FUNCTION_ARGS)
 
 	MemoryContextSwitchTo(oldcontext);
 
-	/* Get worker state */
+	/*
+	 * Copy what we report out of the status buffer under its lock, then
+	 * build the result without it.  Reading the ring unlocked raced with the
+	 * worker and with backends queueing commands.
+	 */
 	state = pgraft_worker_get_state();
-	if (state != NULL && state->status_count > 0)
 	{
-		int			position = 0;
+		typedef struct
+		{
+			int32		type;
+			int32		node_id;
+			int32		port;
+			char		address[sizeof(((pgraft_command_t *) 0)->address)];
+			char		log_data[sizeof(((pgraft_command_t *) 0)->log_data)];
+		} queue_row;
+		queue_row  *rows = palloc(sizeof(queue_row) * MAX_COMMANDS);
+		int			nrows;
 		int			i;
 
-		/* Iterate through status commands */
-		for (i = 0; i < state->status_count; i++)
+		SpinLockAcquire(&state->mutex);
+		nrows = state->status_count;
+		for (i = 0; i < nrows; i++)
 		{
-			int index = (state->status_head + i) % MAX_COMMANDS;
-			pgraft_command_t *cmd = &state->status_commands[index];
+			pgraft_command_t *cmd = &state->status_commands[(state->status_head + i) % MAX_COMMANDS];
+
+			rows[i].type = (int32) cmd->type;
+			rows[i].node_id = cmd->node_id;
+			rows[i].port = cmd->port;
+			memcpy(rows[i].address, cmd->address, sizeof(rows[i].address));
+			memcpy(rows[i].log_data, cmd->log_data, sizeof(rows[i].log_data));
+		}
+		SpinLockRelease(&state->mutex);
+
+		for (i = 0; i < nrows; i++)
+		{
 			Datum		values[6];
 			bool		nulls[6];
 
 			memset(nulls, 0, sizeof(nulls));
+			rows[i].address[sizeof(rows[i].address) - 1] = '\0';
+			rows[i].log_data[sizeof(rows[i].log_data) - 1] = '\0';
 
-			values[0] = Int32GetDatum(position++);
-			values[1] = Int32GetDatum((int32) cmd->type);
-			values[2] = Int32GetDatum(cmd->node_id);
-			values[3] = CStringGetTextDatum(cmd->address);
-			values[4] = Int32GetDatum(cmd->port);
-			values[5] = CStringGetTextDatum(cmd->log_data);
+			values[0] = Int32GetDatum(i);
+			values[1] = Int32GetDatum(rows[i].type);
+			values[2] = Int32GetDatum(rows[i].node_id);
+			values[3] = CStringGetTextDatum(rows[i].address);
+			values[4] = Int32GetDatum(rows[i].port);
+			values[5] = CStringGetTextDatum(rows[i].log_data);
 
 			tuplestore_putvalues(tupstore, tupdesc, values, nulls);
 		}
+		pfree(rows);
 	}
 
 	/* Clean up and return the tuplestore */
@@ -923,10 +1043,10 @@ pgraft_log_sync_with_leader_sql(PG_FUNCTION_ARGS)
 {
     if (pgraft_log_sync_with_leader() != 0) {
         elog(ERROR, "pgraft: failed to sync with leader");
-        return -1;
+        PG_RETURN_BOOL(false);
     }
-    
-    return 0;
+
+    PG_RETURN_BOOL(true);
 }
 
 /*
@@ -941,6 +1061,10 @@ pgraft_replicate_entry_func(PG_FUNCTION_ARGS)
 	pgraft_go_replicate_log_entry_func replicate_func;
 	int result;
 	
+	/* Declared STRICT; guard anyway in case of an older declaration. */
+	if (PG_ARGISNULL(0))
+		PG_RETURN_NULL();
+
 	data_text = PG_GETARG_TEXT_PP(0);
 	data = text_to_cstring(data_text);
 	data_len = strlen(data);
@@ -954,24 +1078,24 @@ pgraft_replicate_entry_func(PG_FUNCTION_ARGS)
 			result = replicate_func(data, data_len);
 			if (result == 1)
 			{
-				return 0;
+				PG_RETURN_BOOL(true);
 			}
 			else
 			{
 				elog(WARNING, "pgraft: failed to replicate log entry");
-				return -1;
+				PG_RETURN_BOOL(false);
 			}
 		}
 		else
 		{
 			elog(ERROR, "pgraft: replicate function not available");
-			return -1;
+			PG_RETURN_BOOL(false);
 		}
 	}
 	else
 	{
 		elog(ERROR, "pgraft: go library not loaded");
-		return -1;
+		PG_RETURN_BOOL(false);
 	}
 }
 
@@ -985,64 +1109,277 @@ pgraft_replicate_entry_func(PG_FUNCTION_ARGS)
 Datum
 pgraft_get_nodes_from_raft(PG_FUNCTION_ARGS)
 {
-	char *result = NULL;
-	text *result_text;
-	FILE *fp;
-	char filepath[MAXPGPATH];
-	char line[4096];
-	const char *data_dir;
-	char *nodes_start = NULL;
-	
-	/* Read nodes list from persistence file (written by background worker) */
-	/* This allows SQL functions to access the data without calling Go directly */
-	
-	data_dir = GetConfigOption("pgraft.data_dir", false, false);
-	if (!data_dir)
-		data_dir = "pgraft-data";
-	
-	snprintf(filepath, sizeof(filepath), "%s/cluster_state.json", data_dir);
-	
-	fp = fopen(filepath, "r");
-	if (!fp)
+	char	   *content;
+	char	   *nodes = NULL;
+
+	/*
+	 * Read the nodes list from the state file written by the background
+	 * worker, so SQL functions never call into the Go library.  The file is
+	 * read in full and parsed as JSON: reading it line by line into a 4096-
+	 * byte buffer cut a long nodes line in the middle of the array and
+	 * returned invalid JSON.
+	 */
+	content = pgraft_read_state_file();
+	if (content == NULL)
 	{
-		elog(DEBUG1, "pgraft_get_nodes_from_raft: could not open state file");
+		elog(DEBUG1, "pgraft_get_nodes_from_raft: could not read state file");
 		PG_RETURN_TEXT_P(cstring_to_text("[]"));
 	}
-	
-	/* Parse the file to extract the "nodes" field */
-	while (fgets(line, sizeof(line), fp) != NULL)
-	{
-		char *nodes_pos = strstr(line, "\"nodes\":");
-		if (nodes_pos)
-		{
-			/* Skip "nodes": */
-			nodes_start = nodes_pos + 8;
-			/* Skip whitespace */
-			while (*nodes_start == ' ' || *nodes_start == '\t')
-				nodes_start++;
-			
-			/* Find the end of the JSON array (before the comma) */
-			char *end = strrchr(nodes_start, ',');
-			if (end)
-			{
-				*end = '\0';
-				result = pstrdup(nodes_start);
-			}
-			break;
-		}
-	}
-	
-	fclose(fp);
-	
-	if (result == NULL)
+
+	(void) pgraft_json_parse_state_file(content, NULL, NULL, NULL, NULL, &nodes);
+	pfree(content);
+
+	if (nodes == NULL)
 	{
 		elog(DEBUG1, "pgraft_get_nodes_from_raft: nodes field not found in file");
 		PG_RETURN_TEXT_P(cstring_to_text("[]"));
 	}
-	
-	/* Convert C string to PostgreSQL text */
-	result_text = cstring_to_text(result);
-	pfree(result);
-	
-	PG_RETURN_TEXT_P(result_text);
+
+	PG_RETURN_TEXT_P(cstring_to_text(nodes));
+}
+
+
+/*
+ * Text name of a command type and status, for the command status view.
+ */
+static const char *
+pgraft_command_type_name(COMMAND_TYPE type)
+{
+	switch (type)
+	{
+		case COMMAND_INIT:
+			return "init";
+		case COMMAND_ADD_NODE:
+			return "add_node";
+		case COMMAND_REMOVE_NODE:
+			return "remove_node";
+		case COMMAND_LOG_APPEND:
+			return "log_append";
+		case COMMAND_LOG_COMMIT:
+			return "log_commit";
+		case COMMAND_LOG_APPLY:
+			return "log_apply";
+		case COMMAND_SHUTDOWN:
+			return "shutdown";
+		case COMMAND_KV_PUT:
+			return "kv_put";
+		case COMMAND_KV_DELETE:
+			return "kv_delete";
+	}
+	return "unknown";
+}
+
+static const char *
+pgraft_command_status_name(COMMAND_STATUS status)
+{
+	switch (status)
+	{
+		case COMMAND_STATUS_PENDING:
+			return "pending";
+		case COMMAND_STATUS_PROCESSING:
+			return "processing";
+		case COMMAND_STATUS_COMPLETED:
+			return "proposed";
+		case COMMAND_STATUS_FAILED:
+			return "failed";
+		case COMMAND_STATUS_APPLIED:
+			return "applied";
+	}
+	return "unknown";
+}
+
+/* Only the fields returned by pgraft.get_command_status(). */
+typedef struct
+{
+	int64		timestamp;
+	COMMAND_TYPE type;
+	COMMAND_STATUS status;
+	int32		node_id;
+	bool		queued;
+	char		kv_key[sizeof(((pgraft_command_t *) 0)->kv_key)];
+	char		kv_client_id[sizeof(((pgraft_command_t *) 0)->kv_client_id)];
+	char		error_message[sizeof(((pgraft_command_t *) 0)->error_message)];
+} pgraft_command_status_row;
+
+static void
+pgraft_project_command_status(pgraft_command_status_row *row,
+							  const pgraft_command_t *cmd, bool queued)
+{
+	row->timestamp = cmd->timestamp;
+	row->type = cmd->type;
+	row->status = cmd->status;
+	row->node_id = cmd->node_id;
+	row->queued = queued;
+
+	memcpy(row->kv_key, cmd->kv_key, sizeof(row->kv_key));
+	memcpy(row->kv_client_id, cmd->kv_client_id, sizeof(row->kv_client_id));
+	memcpy(row->error_message, cmd->error_message, sizeof(row->error_message));
+}
+
+/*
+ * pgraft.get_command_status()
+ *
+ * One row per command still waiting in the worker's queue and per command
+ * the worker has recently processed (the status buffer keeps the last
+ * MAX_COMMANDS).  A backend whose kv_put or kv_delete timed out can find its
+ * command here by client_id.  Values and log data are not shown.
+ */
+Datum
+pgraft_get_command_status_sql(PG_FUNCTION_ARGS)
+{
+	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+	TupleDesc	tupdesc;
+	Tuplestorestate *tupstore;
+	MemoryContext oldcontext;
+	pgraft_worker_state_t *state;
+	pgraft_command_status_row *rows;
+	int			nrows = 0;
+	int			i;
+
+	if (rsinfo == NULL || !IsA(rsinfo, ReturnSetInfo))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("set-valued function called in context that cannot accept a set")));
+
+	oldcontext = MemoryContextSwitchTo(rsinfo->econtext->ecxt_per_query_memory);
+	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
+		elog(ERROR, "return type must be a row type");
+	tupstore = tuplestore_begin_heap(true, false, work_mem);
+	rsinfo->returnMode = SFRM_Materialize;
+	rsinfo->setResult = tupstore;
+	rsinfo->setDesc = tupdesc;
+	MemoryContextSwitchTo(oldcontext);
+
+	/*
+	 * Project both rings under the lock; do not copy payloads that this
+	 * view never returns. Build the tuples after releasing the lock.
+	 */
+	rows = palloc(sizeof(*rows) * MAX_COMMANDS * 2);
+	state = pgraft_worker_get_state();
+
+	SpinLockAcquire(&state->mutex);
+	for (i = 0; i < state->status_count && i < MAX_COMMANDS; i++)
+	{
+		pgraft_project_command_status(&rows[nrows++],
+									  &state->status_commands[(state->status_head + i) % MAX_COMMANDS],
+									  false);
+	}
+	for (i = 0; i < state->command_count && i < MAX_COMMANDS; i++)
+	{
+		pgraft_project_command_status(&rows[nrows++],
+									  &state->commands[(state->command_head + i) % MAX_COMMANDS],
+									  true);
+	}
+	SpinLockRelease(&state->mutex);
+
+	for (i = 0; i < nrows; i++)
+	{
+		pgraft_command_status_row *cmd = &rows[i];
+		bool		is_kv = (cmd->type == COMMAND_KV_PUT ||
+							 cmd->type == COMMAND_KV_DELETE);
+		Datum		values[8];
+		bool		nulls[8];
+
+		memset(nulls, 0, sizeof(nulls));
+		cmd->kv_key[sizeof(cmd->kv_key) - 1] = '\0';
+		cmd->kv_client_id[sizeof(cmd->kv_client_id) - 1] = '\0';
+		cmd->error_message[sizeof(cmd->error_message) - 1] = '\0';
+
+		values[0] = Int64GetDatum(cmd->timestamp);
+		values[1] = CStringGetTextDatum(pgraft_command_type_name(cmd->type));
+		values[2] = CStringGetTextDatum(pgraft_command_status_name(cmd->status));
+		values[3] = BoolGetDatum(cmd->queued);
+
+		if (cmd->type == COMMAND_ADD_NODE || cmd->type == COMMAND_REMOVE_NODE)
+			values[4] = Int32GetDatum(cmd->node_id);
+		else
+			nulls[4] = true;
+
+		if (is_kv && cmd->kv_key[0] != '\0')
+			values[5] = CStringGetTextDatum(cmd->kv_key);
+		else
+			nulls[5] = true;
+
+		if (is_kv && cmd->kv_client_id[0] != '\0')
+			values[6] = CStringGetTextDatum(cmd->kv_client_id);
+		else
+			nulls[6] = true;
+
+		if (cmd->status == COMMAND_STATUS_FAILED && cmd->error_message[0] != '\0')
+			values[7] = CStringGetTextDatum(cmd->error_message);
+		else
+			nulls[7] = true;
+
+		tuplestore_putvalues(tupstore, tupdesc, values, nulls);
+	}
+
+	pfree(rows);
+
+	return (Datum) 0;
+}
+
+/*
+ * pgraft.get_apply_queue_stats()
+ *
+ * Health of the path that applies committed raft entries on this node: the
+ * entries waiting in the apply queue, those the Go layer had to drop before
+ * they reached it, those rejected when applied, and the entry the worker is
+ * retrying, if any.  All counters are since server start.
+ */
+Datum
+pgraft_get_apply_queue_stats(PG_FUNCTION_ARGS)
+{
+	TupleDesc	tupdesc;
+	pgraft_worker_state_t *state;
+	Datum		values[12];
+	bool		nulls[12];
+	uint64		written;
+	uint64		consumed;
+	uint64		retry_index;
+	int			command_depth;
+
+	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
+		elog(ERROR, "return type must be a row type");
+	tupdesc = BlessTupleDesc(tupdesc);
+
+	state = pgraft_worker_get_state();
+	memset(nulls, 0, sizeof(nulls));
+
+	/*
+	 * Read the consumer's position first: it can only fall further behind
+	 * the producer's, so the depth computed below is never negative.
+	 */
+	consumed = pg_atomic_read_u64(&state->apply_read);
+	pg_read_barrier();
+	written = pg_atomic_read_u64(&state->apply_write);
+	retry_index = pg_atomic_read_u64(&state->apply_retry_index);
+
+	SpinLockAcquire(&state->mutex);
+	command_depth = state->command_count;
+	SpinLockRelease(&state->mutex);
+
+	values[0] = Int64GetDatum((int64) (written >= consumed ? written - consumed : 0));
+	values[1] = Int32GetDatum(MAX_APPLY_ENTRIES);
+	values[2] = Int64GetDatum((int64) written);
+	values[3] = Int64GetDatum((int64) consumed);
+	values[4] = Int64GetDatum((int64) (pg_atomic_read_u64(&state->apply_dropped_full_total) +
+									   pg_atomic_read_u64(&state->apply_dropped_full)));
+	values[5] = Int64GetDatum((int64) (pg_atomic_read_u64(&state->apply_dropped_size_total) +
+									   pg_atomic_read_u64(&state->apply_dropped_size)));
+	values[6] = Int64GetDatum((int64) pg_atomic_read_u64(&state->apply_dropped_detached));
+	values[7] = Int64GetDatum((int64) pg_atomic_read_u64(&state->apply_rejected_total));
+	values[8] = Int64GetDatum((int64) pg_atomic_read_u64(&state->last_applied_index));
+	if (retry_index != 0)
+	{
+		values[9] = Int64GetDatum((int64) retry_index);
+		values[10] = Int64GetDatum((int64) pg_atomic_read_u64(&state->apply_retry_attempts));
+	}
+	else
+	{
+		nulls[9] = true;
+		nulls[10] = true;
+	}
+	values[11] = Int32GetDatum(command_depth);
+
+	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(tupdesc, values, nulls)));
 }

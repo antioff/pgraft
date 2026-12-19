@@ -5,7 +5,10 @@
  */
 
 #include "postgres.h"
+
 #include <json-c/json.h>
+#include <stdlib.h>
+#include <string.h>
 #include "utils/timestamp.h"
 
 #include "../include/pgraft_core.h"
@@ -18,7 +21,8 @@
  * Returns number of nodes parsed, -1 on error
  */
 int
-pgraft_parse_nodes_json(const char *nodes_json, int32_t *node_ids, char **addresses, int max_nodes)
+pgraft_parse_nodes_json(const char *nodes_json, int32_t *node_ids, char **addresses,
+						int32_t *ports, int max_nodes)
 {
 	struct json_object *root;
 	int node_count = 0;
@@ -62,11 +66,31 @@ pgraft_parse_nodes_json(const char *nodes_json, int32_t *node_ids, char **addres
 			json_object_is_type(addr_obj, json_type_string))
 		{
 			const char *address = json_object_get_string(addr_obj);
+
 			if (address && node_id > 0)
 			{
-				node_ids[node_count] = (int32_t)node_id;
+				node_ids[node_count] = (int32_t) node_id;
 				strncpy(addresses[node_count], address, 255);
 				addresses[node_count][255] = '\0';
+
+				/*
+				 * The Go layer reports each member as "host:port".  Split the
+				 * port off so callers can keep it; the caller's shared-memory
+				 * node array has a separate port field that would otherwise
+				 * be left at zero.
+				 */
+				if (ports != NULL)
+				{
+					char	   *colon = strrchr(addresses[node_count], ':');
+
+					ports[node_count] = 0;
+					if (colon != NULL && colon[1] != '\0')
+					{
+						ports[node_count] = (int32_t) strtol(colon + 1, NULL, 10);
+						*colon = '\0';	/* leave a bare host in the address */
+					}
+				}
+
 				node_count++;
 			}
 		}
@@ -88,9 +112,11 @@ pgraft_parse_kv_json_entry(const char *data, size_t len)
 	struct json_object *type_obj, *key_obj, *value_obj;
 	const char *type_str, *key_str, *value_str;
 	char	   *sql_cmd;
+	char	   *quoted_key;
+	char	   *quoted_value;
 	size_t		sql_len;
 	
-	elog(LOG, "pgraft: parsing JSON entry: %.*s", (int)len, data);
+	elog(DEBUG1, "pgraft: parsing JSON entry: %.*s", (int) len, data);
 	
 	/* Parse JSON using json-c library */
 	json_obj = json_tokener_parse(data);
@@ -145,20 +171,35 @@ pgraft_parse_kv_json_entry(const char *data, size_t len)
 		
 		key_str = json_object_get_string(key_obj);
 		value_str = json_object_get_string(value_obj);
-		
-		/* Build SQL command */
-		sql_len = strlen(key_str) + strlen(value_str) + 100;
+
+		/*
+		 * Build the SQL with the key and value as properly quoted literals.
+		 *
+		 * These strings arrive from the Raft log, i.e. from whatever any node
+		 * proposed, so interpolating them raw (as this used to do) let a key
+		 * like  a'); DROP TABLE t; --  execute arbitrary SQL under
+		 * SPI_execute() on every member of the cluster.  pgraft_quote_literal()
+		 * escapes embedded quotes and backslashes and adds the delimiters.
+		 */
+		quoted_key = pgraft_quote_literal(key_str);
+		quoted_value = pgraft_quote_literal(value_str);
+
+		sql_len = strlen(quoted_key) + strlen(quoted_value) + 64;
 		sql_cmd = palloc(sql_len);
-		snprintf(sql_cmd, sql_len, "SELECT pgraft_kv_put_local('%s', '%s')", key_str, value_str);
-		
+		snprintf(sql_cmd, sql_len, "SELECT pgraft.kv_put_local(%s, %s)",
+				 quoted_key, quoted_value);
+
 		/* Set up entry */
 		entry->op = 1; /* PUT operation */
 		strncpy(entry->database, "postgres", sizeof(entry->database) - 1);
 		strncpy(entry->schema, "public", sizeof(entry->schema) - 1);
 		strncpy(entry->sql, sql_cmd, sizeof(entry->sql) - 1);
-		
-		elog(LOG, "pgraft: parsed kv_put operation: key=%s, value=%s, sql=%s", key_str, value_str, sql_cmd);
-		
+		entry->sql[sizeof(entry->sql) - 1] = '\0';
+
+		elog(DEBUG1, "pgraft: parsed kv_put operation for key %s", quoted_key);
+
+		pfree(quoted_value);
+		pfree(quoted_key);
 		pfree(sql_cmd);
 		
 	} else if (strcmp(type_str, "kv_delete") == 0) {
@@ -178,20 +219,24 @@ pgraft_parse_kv_json_entry(const char *data, size_t len)
 		}
 		
 		key_str = json_object_get_string(key_obj);
-		
-		/* Build SQL command */
-		sql_len = strlen(key_str) + 100;
+
+		/* Quote the replicated key; see the comment in the kv_put branch. */
+		quoted_key = pgraft_quote_literal(key_str);
+
+		sql_len = strlen(quoted_key) + 64;
 		sql_cmd = palloc(sql_len);
-		snprintf(sql_cmd, sql_len, "SELECT pgraft_kv_delete_local('%s')", key_str);
-		
+		snprintf(sql_cmd, sql_len, "SELECT pgraft.kv_delete_local(%s)", quoted_key);
+
 		/* Set up entry */
 		entry->op = 2; /* DELETE operation */
 		strncpy(entry->database, "postgres", sizeof(entry->database) - 1);
 		strncpy(entry->schema, "public", sizeof(entry->schema) - 1);
 		strncpy(entry->sql, sql_cmd, sizeof(entry->sql) - 1);
-		
-		elog(LOG, "pgraft: parsed kv_delete operation: key=%s, sql=%s", key_str, sql_cmd);
-		
+		entry->sql[sizeof(entry->sql) - 1] = '\0';
+
+		elog(DEBUG1, "pgraft: parsed kv_delete operation for key %s", quoted_key);
+
+		pfree(quoted_key);
 		pfree(sql_cmd);
 		
 	} else {
@@ -223,21 +268,36 @@ pgraft_json_create_kv_operation(pgraft_kv_op_type_t op_type, const char *key, co
 	int64_t timestamp;
 	size_t json_len;
 	
+	/*
+	 * Report failures via the return value only.
+	 *
+	 * The background worker calls this from its command loop and deliberately
+	 * handles a -1 return as "fail just this command"; raising ERROR here
+	 * instead unwinds out of that loop and restarts the whole worker, which is
+	 * exactly what the caller is trying to avoid.  Note also that every error
+	 * path must release json_obj first - elog(ERROR) used to jump out before
+	 * the json_object_put(), leaking a json-c object off the palloc heap.
+	 */
+	if (!key) {
+		elog(WARNING, "pgraft_json: KV operation requires a key");
+		return -1;
+	}
+
 	/* Create JSON object */
 	json_obj = json_object_new_object();
 	if (!json_obj) {
-		elog(ERROR, "pgraft_json: failed to create JSON object");
+		elog(WARNING, "pgraft_json: failed to create JSON object");
 		return -1;
 	}
-	
+
 	/* Set operation type */
 	if (op_type == PGRAFT_KV_PUT) {
 		type_obj = json_object_new_string("kv_put");
 	} else if (op_type == PGRAFT_KV_DELETE) {
 		type_obj = json_object_new_string("kv_delete");
 	} else {
-		elog(ERROR, "pgraft_json: unknown KV operation type: %d", op_type);
 		json_object_put(json_obj);
+		elog(WARNING, "pgraft_json: unknown KV operation type: %d", op_type);
 		return -1;
 	}
 	json_object_object_add(json_obj, "type", type_obj);
@@ -258,23 +318,24 @@ pgraft_json_create_kv_operation(pgraft_kv_op_type_t op_type, const char *key, co
 	json_object_object_add(json_obj, "timestamp", timestamp_obj);
 	
 	/* Set client ID */
-	client_id_obj = json_object_new_string(client_id);
+	client_id_obj = json_object_new_string(client_id ? client_id : "");
 	json_object_object_add(json_obj, "client_id", client_id_obj);
 	
 	/* Convert to string */
 	json_string = json_object_to_json_string(json_obj);
 	
 	if (!json_string) {
-		elog(ERROR, "pgraft_json: failed to convert JSON to string");
 		json_object_put(json_obj);
+		elog(WARNING, "pgraft_json: failed to convert JSON to string");
 		return -1;
 	}
 	
 	/* Copy to buffer with bounds checking */
 	json_len = strlen(json_string);
 	if (json_len >= buffer_size) {
-		elog(ERROR, "pgraft_json: KV operation JSON string too long for buffer (len=%zu, max=%zu)", json_len, buffer_size - 1);
 		json_object_put(json_obj);
+		elog(WARNING, "pgraft_json: KV operation JSON string too long for buffer (len=%zu, max=%zu)",
+			 json_len, buffer_size - 1);
 		return -1;
 	}
 	strncpy(json_buffer, json_string, buffer_size - 1);
@@ -303,44 +364,59 @@ pgraft_json_parse_kv_operation(const char *json_data, size_t len, int *op_type, 
 	/* Parse JSON */
 	json_obj = json_tokener_parse(json_data);
 	if (!json_obj) {
-		elog(ERROR, "pgraft_json: failed to parse JSON");
+		elog(WARNING, "pgraft_json: failed to parse JSON");
 		return -1;
 	}
 	
 	/* Extract type */
 	if (!json_object_object_get_ex(json_obj, "type", &type_obj)) {
-		elog(ERROR, "pgraft_json: missing 'type' field in JSON");
 		json_object_put(json_obj);
+		elog(WARNING, "pgraft_json: missing 'type' field in JSON");
 		return -1;
 	}
 	type_str = json_object_get_string(type_obj);
-	
-	/* Extract key */
-	if (!json_object_object_get_ex(json_obj, "key", &key_obj)) {
-		elog(ERROR, "pgraft_json: missing 'key' field in JSON");
+	if (type_str == NULL) {
+		elog(WARNING, "pgraft_json: 'type' field is not a string");
 		json_object_put(json_obj);
 		return -1;
 	}
+
+	/* Extract key */
+	if (!json_object_object_get_ex(json_obj, "key", &key_obj)) {
+		json_object_put(json_obj);
+		elog(WARNING, "pgraft_json: missing 'key' field in JSON");
+		return -1;
+	}
 	key_str = json_object_get_string(key_obj);
-	
+	if (key_str == NULL) {
+		elog(WARNING, "pgraft_json: 'key' field is not a string");
+		json_object_put(json_obj);
+		return -1;
+	}
+
 	/* Determine operation type */
 	if (strcmp(type_str, "kv_put") == 0) {
 		*op_type = PGRAFT_KV_PUT;
 		
 		/* Extract value for PUT operations */
 		if (!json_object_object_get_ex(json_obj, "value", &value_obj)) {
-			elog(ERROR, "pgraft_json: missing 'value' field in PUT operation");
 			json_object_put(json_obj);
+			elog(WARNING, "pgraft_json: missing 'value' field in PUT operation");
 			return -1;
 		}
 		value_str = json_object_get_string(value_obj);
+		if (value_str == NULL) {
+			elog(WARNING, "pgraft_json: 'value' field is not a string");
+			json_object_put(json_obj);
+			return -1;
+		}
 		*value = pstrdup(value_str);
 	} else if (strcmp(type_str, "kv_delete") == 0) {
 		*op_type = PGRAFT_KV_DELETE;
 		*value = NULL; /* DELETE operations don't have values */
 	} else {
-		elog(ERROR, "pgraft_json: unknown operation type: %s", type_str);
 		json_object_put(json_obj);
+		elog(WARNING, "pgraft_json: unknown operation type: %s", type_str);
 		return -1;
 	}
 	
@@ -354,10 +430,37 @@ pgraft_json_parse_kv_operation(const char *json_data, size_t len, int *op_type, 
 }
 
 /*
+ * Return a palloc'd copy of the string member "field" of the JSON object in
+ * json_data, or NULL if it is missing or not a string.
+ */
+char *
+pgraft_json_get_string_field(const char *json_data, const char *field)
+{
+	json_object *json_obj;
+	json_object *val;
+	char	   *result = NULL;
+
+	if (json_data == NULL || field == NULL)
+		return NULL;
+
+	json_obj = json_tokener_parse(json_data);
+	if (json_obj == NULL)
+		return NULL;
+
+	if (json_object_is_type(json_obj, json_type_object) &&
+		json_object_object_get_ex(json_obj, field, &val) &&
+		json_object_is_type(val, json_type_string))
+		result = pstrdup(json_object_get_string(val));
+
+	json_object_put(json_obj);
+	return result;
+}
+
+/*
  * Create KV stats JSON using json-c library
  */
 int
-pgraft_json_create_kv_stats(pgraft_kv_store_t *stats, char *json_buffer, size_t buffer_size)
+pgraft_json_create_kv_stats(pgraft_kv_counters_t *stats, char *json_buffer, size_t buffer_size)
 {
 	json_object *json_obj;
 	json_object *num_entries_obj;
@@ -371,7 +474,7 @@ pgraft_json_create_kv_stats(pgraft_kv_store_t *stats, char *json_buffer, size_t 
 	/* Create JSON object */
 	json_obj = json_object_new_object();
 	if (!json_obj) {
-		elog(ERROR, "pgraft_json: failed to create JSON object");
+		elog(WARNING, "pgraft_json: failed to create JSON object");
 		return -1;
 	}
 	
@@ -397,15 +500,15 @@ pgraft_json_create_kv_stats(pgraft_kv_store_t *stats, char *json_buffer, size_t 
 	/* Convert to string */
 	json_string = json_object_to_json_string(json_obj);
 	if (!json_string) {
-		elog(ERROR, "pgraft_json: failed to convert JSON to string");
 		json_object_put(json_obj);
+		elog(WARNING, "pgraft_json: failed to convert JSON to string");
 		return -1;
 	}
 	
 	/* Copy to buffer */
 	if (strlen(json_string) >= buffer_size) {
-		elog(ERROR, "pgraft_json: JSON string too long for buffer");
 		json_object_put(json_obj);
+		elog(WARNING, "pgraft_json: JSON string too long for buffer");
 		return -1;
 	}
 	strcpy(json_buffer, json_string);
@@ -418,20 +521,25 @@ pgraft_json_create_kv_stats(pgraft_kv_store_t *stats, char *json_buffer, size_t 
 
 /*
  * Create key list JSON array using json-c library
+ *
+ * Returns a palloc'd string, or NULL on failure.  There is no size limit:
+ * the old fixed 8192-byte buffer made the function return an empty array
+ * once the keys no longer fitted.  The caller must hold the store's lock.
  */
-int
-pgraft_json_create_key_list(pgraft_kv_store_t *store, char *json_buffer, size_t buffer_size)
+char *
+pgraft_json_create_key_list(pgraft_kv_store_t *store)
 {
 	json_object *json_array;
 	json_object *key_obj;
 	int i;
 	const char *json_string;
+	char	   *result;
 	
 	/* Create JSON array */
 	json_array = json_object_new_array();
 	if (!json_array) {
-		elog(ERROR, "pgraft_json: failed to create JSON array");
-		return -1;
+		elog(WARNING, "pgraft_json: failed to create JSON array");
+		return NULL;
 	}
 	
 	/* Add all non-deleted keys to array */
@@ -443,25 +551,93 @@ pgraft_json_create_key_list(pgraft_kv_store_t *store, char *json_buffer, size_t 
 	}
 	
 	/* Convert to string */
-	json_string = json_object_to_json_string(json_array);
+	json_string = json_object_to_json_string_ext(json_array, JSON_C_TO_STRING_PLAIN);
 	if (!json_string) {
-		elog(ERROR, "pgraft_json: failed to convert JSON array to string");
 		json_object_put(json_array);
-		return -1;
+		elog(WARNING, "pgraft_json: failed to convert JSON array to string");
+		return NULL;
 	}
 	
-	/* Copy to buffer */
-	if (strlen(json_string) >= buffer_size) {
-		elog(ERROR, "pgraft_json: JSON array too long for buffer");
-		json_object_put(json_array);
-		return -1;
-	}
-	strcpy(json_buffer, json_string);
+	result = pstrdup(json_string);
 	
 	/* Clean up */
 	json_object_put(json_array);
 	
-	return 0;
+	return result;
+}
+
+/*
+ * Parse the cluster_state.json file written by the background worker.
+ *
+ * Any output pointer may be NULL.  *nodes_json, when requested, receives a
+ * palloc'd copy of the "nodes" array (or NULL when the file has none).
+ * Returns 0 when leader_id, term, node_id and updated_at were all present,
+ * -1 otherwise.
+ */
+int
+pgraft_json_parse_state_file(const char *content, int64_t *leader_id,
+							 int64_t *term, int64_t *node_id,
+							 int64_t *updated_at, char **nodes_json)
+{
+	struct json_object *root;
+	struct json_object *obj;
+	int			found = 0;
+
+	if (nodes_json)
+		*nodes_json = NULL;
+	if (content == NULL)
+		return -1;
+
+	root = json_tokener_parse(content);
+	if (root == NULL)
+		return -1;
+	if (!json_object_is_type(root, json_type_object))
+	{
+		json_object_put(root);
+		return -1;
+	}
+
+	if (json_object_object_get_ex(root, "leader_id", &obj) &&
+		json_object_is_type(obj, json_type_int))
+	{
+		if (leader_id)
+			*leader_id = json_object_get_int64(obj);
+		found++;
+	}
+	if (json_object_object_get_ex(root, "term", &obj) &&
+		json_object_is_type(obj, json_type_int))
+	{
+		if (term)
+			*term = json_object_get_int64(obj);
+		found++;
+	}
+	if (json_object_object_get_ex(root, "node_id", &obj) &&
+		json_object_is_type(obj, json_type_int))
+	{
+		if (node_id)
+			*node_id = json_object_get_int64(obj);
+		found++;
+	}
+	if (json_object_object_get_ex(root, "updated_at", &obj) &&
+		json_object_is_type(obj, json_type_int))
+	{
+		if (updated_at)
+			*updated_at = json_object_get_int64(obj);
+		found++;
+	}
+	if (nodes_json &&
+		json_object_object_get_ex(root, "nodes", &obj) &&
+		json_object_is_type(obj, json_type_array))
+	{
+		const char *s = json_object_to_json_string_ext(obj, JSON_C_TO_STRING_PLAIN);
+
+		if (s)
+			*nodes_json = pstrdup(s);
+	}
+
+	json_object_put(root);
+
+	return (found == 4) ? 0 : -1;
 }
 
 /*

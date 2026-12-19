@@ -6,10 +6,11 @@ This guide covers building pgraft from source for development and contributing.
 
 Ensure you have all required dependencies:
 
-- **PostgreSQL 17+**: With development headers
-- **Go 1.21+**: For Raft implementation
-- **GCC**: C compiler
-- **Make**: Build system
+- **PostgreSQL 15 – 18**: With development headers
+- **Go 1.23+**: For Raft implementation
+- **GCC or Clang**: C compiler
+- **Make** and **pkg-config**: Build system
+- **json-c**: Development files
 
 See [Installation](../getting-started/installation.md) for system-specific installation instructions.
 
@@ -26,29 +27,28 @@ cd pgraft
 
 ```bash
 make clean
-make
+make PG_CONFIG=/path/to/pg_config
 ```
 
 The build process:
 
-1. **Compiles C sources** (`src/*.c`) to object files
-2. **Builds Go library** (`src/pgraft_go.go`) to shared library
-3. **Links everything** into final `pgraft.dylib` (or `.so` on Linux)
-4. **Creates extension SQL** from `pgraft--1.0.sql`
+1. **Builds the Go library** (`src/pgraft_go.go`) into `src/pgraft_go.so`
+   (`src/pgraft_go.dylib` on macOS), with `-mod=readonly` so that
+   `src/go.mod` and `src/go.sum` are used exactly as committed
+2. **Compiles the C sources** (`src/*.c`) to object files
+3. **Links** them into `pgraft.so` (`pgraft.dylib` on macOS)
 
 ### 3. Install
 
 ```bash
-# Find PostgreSQL paths
-PG_LIB=$(pg_config --libdir)
-PG_SHARE=$(pg_config --sharedir)
-
-# Install files
-cp pgraft.dylib $PG_LIB/
-cp src/pgraft_go.dylib $PG_LIB/
-cp pgraft.control $PG_SHARE/extension/
-cp pgraft--1.0.sql $PG_SHARE/extension/
+sudo make install PG_CONFIG=/path/to/pg_config
 ```
+
+This installs `pgraft.so` and `pgraft_go.so` into
+`pg_config --pkglibdir`, and `pgraft.control` with the SQL scripts
+listed in the Makefile's `DATA` (`pgraft--2.0.sql` and the upgrade
+script `pgraft--1.0--2.0.sql`) into `$(pg_config --sharedir)/extension`.
+Do not copy the files by hand.
 
 ## Build Targets
 
@@ -69,12 +69,10 @@ make install
 
 ```bash
 make clean
-CFLAGS="-g -O0" make
+make DEBUG=1 PG_CONFIG=/path/to/pg_config
 ```
 
-This builds with:
-- `-g`: Debug symbols
-- `-O0`: No optimization
+This adds `-g -O0 -DDEBUG` to the C compiler flags.
 
 ## Verifying Build
 
@@ -102,10 +100,13 @@ ldd pgraft.so
 
 ### Test Extension
 
+Start a server with `shared_preload_libraries = 'pgraft'` (and the
+`pgraft.*` settings from the [Quick Start](../getting-started/quick-start.md)),
+then:
+
 ```bash
-# Start PostgreSQL with extension
 psql -c "CREATE EXTENSION pgraft;"
-psql -c "SELECT pgraft_test();"
+psql -c "SELECT pgraft.get_version();"
 ```
 
 ## Development Workflow
@@ -120,27 +121,22 @@ vim src/pgraft_core.c
 make clean && make
 
 # 3. Reinstall
-make install
+sudo make install
 
-# 4. Restart PostgreSQL
+# 4. Restart PostgreSQL (the libraries are loaded at server start)
 pg_ctl restart -D /path/to/data
 
 # 5. Test
-psql -c "SELECT pgraft_test();"
+psql -c "SELECT pgraft.get_worker_state();"
 ```
 
 ### Incremental Builds
 
 For faster development, you can rebuild only changed files:
 
-```bash
-# Rebuild only C files (if Go unchanged)
-make pgraft.dylib
-
-# Rebuild only Go (if C unchanged)
-cd src
-go build -buildmode=c-shared -o pgraft_go.dylib pgraft_go.go
-```
+`make` rebuilds only what changed. The Go library is rebuilt when
+`src/pgraft_go.go`, `src/go.mod` or `src/go.sum` changes, and every C
+object depends on it, so a Go change also recompiles the C sources.
 
 ## Code Organization
 
@@ -233,26 +229,17 @@ if (condition) {
 
 ## Testing
 
-### Unit Tests
-
-```bash
-cd examples
-./run.sh --destroy
-./run.sh --init
-./run.sh --status
-```
+See [Testing](testing.md).
 
 ### Manual Testing
 
 ```sql
--- Test basic functionality
-SELECT pgraft_test();
-SELECT pgraft_init();
-SELECT pgraft_is_leader();
-
--- Test cluster operations
-SELECT pgraft_add_node(2, '127.0.0.1', 7002);
-SELECT * FROM pgraft_get_cluster_status();
+-- On a server started with shared_preload_libraries = 'pgraft'
+-- and the pgraft.* settings from the Quick Start
+SELECT pgraft.get_worker_state();
+SELECT pgraft.is_leader();
+SELECT * FROM pgraft.get_nodes();
+SELECT * FROM pgraft.get_cluster_status();
 ```
 
 ## Debugging
@@ -260,7 +247,7 @@ SELECT * FROM pgraft_get_cluster_status();
 ### Enable Debug Output
 
 ```sql
-SELECT pgraft_set_debug(true);
+SELECT pgraft.set_debug(true);
 ```
 
 ### Check Logs
@@ -341,8 +328,11 @@ make clean && make
 # Ensure Go modules are downloaded
 cd src
 go mod download
-go mod tidy
 ```
+
+The build uses `-mod=readonly` and fails rather than change `go.mod` or
+`go.sum`. If you changed the Go imports, run `go mod tidy` in `src/`
+yourself and commit the result.
 
 ### Link Errors
 
@@ -357,7 +347,7 @@ export LD_LIBRARY_PATH=/usr/local/pgsql/lib    # Linux
 The `Makefile` uses PostgreSQL's PGXS build system:
 
 ```makefile
-PG_CONFIG = pg_config
+PG_CONFIG ?= pg_config
 PGXS := $(shell $(PG_CONFIG) --pgxs)
 include $(PGXS)
 ```

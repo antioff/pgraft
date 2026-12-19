@@ -1,11 +1,11 @@
 
 # pgraft — PostgreSQL Raft Consensus Extension
 
-<div align="center">
+<div align="center" markdown>
 
-[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-14+-blue.svg)](https://postgresql.org/)
-[![Go](https://img.shields.io/badge/Go-1.15+-00ADD8.svg)](https://golang.org/)
-[![Build Status](https://img.shields.io/badge/Build-Passing-brightgreen.svg)]()
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-15+-blue.svg)](https://postgresql.org/)
+[![Go](https://img.shields.io/badge/Go-1.23+-00ADD8.svg)](https://golang.org/)
+[![CI](https://github.com/pgElephant/pgraft/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/pgElephant/pgraft/actions/workflows/ci.yml)
 
 **Distributed consensus for PostgreSQL using the Raft algorithm**
 
@@ -18,79 +18,84 @@
 
 ## Overview
 
-**pgraft** is a PostgreSQL extension that implements the Raft consensus algorithm for distributed PostgreSQL clusters. It provides:
+**pgraft** embeds a Raft group in PostgreSQL for leader election and
+a replicated key/value store. It replicates pgraft key/value writes and
+Raft membership changes, not PostgreSQL tables, SQL statements, or DDL.
+It does not promote PostgreSQL standbys or move client connections.
 
-- **Automatic leader election**
-- **Crash-safe log replication**
-- **100% split-brain prevention**
-- **Zero-downtime failover**
-- **Unified configuration and monitoring**
+See [limits and operational behavior](operations/limits.md) for the
+boundary between pgraft and PostgreSQL replication.
 
 ## Detailed Features List
 
 - **Raft Consensus Engine**: Embedded etcd-io/raft for proven, production-grade consensus
-- **Automatic Leader Election**: Quorum-based, deterministic, and fully automated
-- **Crash-Safe Log Replication**: All state changes are replicated and persisted across nodes
-- **100% Split-Brain Prevention**: Mathematical guarantee—never more than one leader per term
-- **Zero-Downtime Failover**: Seamless failover with sub-second detection and recovery
+- **Automatic Leader Election**: Raft elects a leader when a voting majority is available
+- **Replicated pgraft State**: The Raft log carries pgraft key/value writes and membership changes
+- **Single Raft Leader Per Term**: Raft election safety applies to the pgraft group, not PostgreSQL primary roles
+- **Raft Leader Recovery**: The group can elect a replacement leader; writes can pause during the election
 - **Leader-Driven Cluster Management**: Node addition/removal and configuration changes are always performed by the elected leader and automatically replicated
 - **Background Worker Architecture**: PostgreSQL C background worker drives Raft ticks and state transitions
 - **Persistent Storage**: HardState, log entries, and snapshots survive crashes and restarts
 - **Production-Ready Quality**: 0 compilation errors/warnings, 100% PostgreSQL C standards compliant, and comprehensive test coverage
-- **Observability**: Built-in monitoring functions, Prometheus metrics, and detailed logging
-- **Secure by Design**: Follows PostgreSQL security best practices; supports SSL/TLS and role-based access
+- **Observability**: Built-in monitoring functions and views, and detailed logging to the server log
+- **Access Control**: Read-only functions and views are available to all roles; functions that change state are revoked from PUBLIC and can be granted to chosen roles
 - **Comprehensive Documentation**: Complete documentation with examples, tutorials, and operational guides
 
 ## Quick Example
 
+Every node lists the same members in `postgresql.conf`; raft starts
+with the server and the nodes elect a leader on their own:
+
+```ini
+shared_preload_libraries = 'pgraft'
+pgraft.name = 'node1'
+pgraft.initial_cluster = 'node1=http://node1.example.com:7001,node2=http://node2.example.com:7001,node3=http://node3.example.com:7001'
+pgraft.listen_peer_urls = 'http://node1.example.com:7001'
+pgraft.initial_cluster_token = 'my-cluster'
+pgraft.data_dir = '/var/lib/pgraft'
+```
+
 ```sql
--- Create extension (automatically initializes from postgresql.conf settings)
+-- Install the SQL interface (does not start or configure raft)
 CREATE EXTENSION pgraft;
 
 -- Check cluster status
-SELECT * FROM pgraft_get_cluster_status();
+SELECT * FROM pgraft.get_cluster_status();
 
 -- Check if current node is leader
-SELECT pgraft_is_leader();
-
--- If leader, add other nodes to the cluster
-SELECT pgraft_add_node(2, 'node2.example.com', 7002);
-SELECT pgraft_add_node(3, 'node3.example.com', 7003);
+SELECT pgraft.is_leader();
 
 -- View all cluster nodes
-SELECT * FROM pgraft_get_nodes();
+SELECT * FROM pgraft.get_nodes();
 ```
 
 ## Architecture at a Glance
 
 ```
-PostgreSQL Background Worker (C)
-    ↓ Every 100ms
-pgraft_go_tick() [C→Go]
-    ↓
-raftNode.Tick() [etcd-io/raft]
+PostgreSQL background worker (C)
+    ↓ loads the Go raft library and starts raft from postgresql.conf
+Tick goroutine: raftNode.Tick() every 100 ms [etcd-io/raft]
     ↓
 Ready() messages
     ↓
-raftProcessingLoop() [Goroutine]
+Processing goroutine
     ↓
 Persist → Send → Apply → Advance
 ```
 
 ## Why pgraft?
 
-### Split-Brain Protection
+### Raft Quorum
 
-pgraft provides **100% split-brain protection** through:
-
-- **Quorum Requirement**: Leader needs majority votes (N/2 + 1)
-- **Term Monotonicity**: Higher term always wins
-- **Log Completeness**: Only up-to-date nodes can be elected
-- **Single Leader Per Term**: Mathematical guarantee from Raft algorithm
+A candidate needs votes from a majority of the Raft group. Raft elects at
+most one leader per term, and a leader that can no longer contact a quorum
+steps down after a timeout. These properties govern the Raft group; they
+do not prevent separate PostgreSQL servers from accepting ordinary SQL
+writes.
 
 ### Automatic Replication
 
-When you add a node to the leader, it **automatically appears on ALL other nodes**. You only need to run **ONE command on the leader**. The Raft consensus protocol handles everything else.
+The initial members come from `pgraft.initial_cluster` on every node. When you later add a node to a running cluster, you run **one command on the leader** and the membership change is replicated to all other nodes by raft.
 
 ### Production Quality
 
@@ -103,7 +108,7 @@ When you add a node to the leader, it **automatically appears on ALL other nodes
 
 ## Performance
 
-- **Tick Interval**: 100ms (worker-driven)
+- **Tick Interval**: 100ms
 - **Election Timeout**: 1000ms (default, configurable)
 - **Heartbeat**: 100ms (default, configurable)
 - **Memory**: ~50MB per node

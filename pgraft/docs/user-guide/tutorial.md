@@ -18,26 +18,17 @@ This tutorial will walk you through setting up a complete **pgraft** cluster fro
 
 ### System Requirements
 
-- **Operating System**: Linux, macOS, or Windows
-- **PostgreSQL**: Version 17 or higher
-- **Go**: Version 1.21 or higher
+- **Operating System**: Linux or macOS
+- **PostgreSQL**: Version 15 to 18
+- **Go**: Version 1.23 or higher
 - **Memory**: Minimum 2GB RAM per node
 - **Disk**: Minimum 10GB free space per node
 - **Network**: Reliable network connectivity between nodes
 
 ### Software Dependencies
 
-```bash
-# Ubuntu/Debian
-sudo apt-get update
-sudo apt-get install postgresql-17 postgresql-server-dev-17 golang-go build-essential
-
-# CentOS/RHEL
-sudo yum install postgresql17 postgresql17-devel golang gcc make
-
-# macOS
-brew install postgresql@17 go
-```
+See [Installation](../getting-started/installation.md) for the packages
+each platform needs (including json-c and pkg-config).
 
 ## Installation
 
@@ -48,26 +39,23 @@ brew install postgresql@17 go
 git clone https://github.com/pgelephant/pgraft.git
 cd pgraft
 
-# Build the extension
+# Build and install the extension
 make clean
-make
-sudo make install
-
-# Verify installation
-make installcheck
+make PG_CONFIG=/usr/local/pgsql.17/bin/pg_config
+sudo make install PG_CONFIG=/usr/local/pgsql.17/bin/pg_config
 ```
 
 ### Step 2: Verify Installation
 
 ```bash
 # Check if extension files are installed
-ls -la /usr/local/pgsql.17/lib/pgraft*
-ls -la /usr/local/pgsql.17/share/extension/pgraft*
+ls -la $(/usr/local/pgsql.17/bin/pg_config --pkglibdir)/pgraft*
+ls -la $(/usr/local/pgsql.17/bin/pg_config --sharedir)/extension/pgraft*
 
 # Expected output:
-# pgraft.dylib (or .so on Linux)
+# pgraft.so and pgraft_go.so (.dylib on macOS)
 # pgraft.control
-# pgraft--1.0.sql
+# pgraft--2.0.sql, pgraft--1.0--2.0.sql
 ```
 
 ## Basic Cluster Setup
@@ -84,7 +72,15 @@ mkdir -p /data/node1 /data/node2 /data/node3
 /usr/local/pgsql.17/bin/initdb -D /data/node1
 /usr/local/pgsql.17/bin/initdb -D /data/node2
 /usr/local/pgsql.17/bin/initdb -D /data/node3
+
+# Raft state directories, one per node, outside the data directories
+mkdir -p /data/raft1 /data/raft2 /data/raft3
+chmod 700 /data/raft1 /data/raft2 /data/raft3
 ```
+
+Each node gets its own PostgreSQL port (5433 to 5435) and its own raft
+peer port (7001 to 7003). The peer port carries raft traffic between
+the nodes and is the one that appears in `pgraft.initial_cluster`.
 
 ### Step 2: Configure PostgreSQL
 
@@ -99,10 +95,15 @@ port = 5433
 shared_preload_libraries = 'pgraft'
 
 # pgraft configuration
-pgraft.node_id = 1
-pgraft.address = '127.0.0.1'
-pgraft.port = 5433
-pgraft.cluster_name = 'tutorial_cluster'
+pgraft.name = 'node1'
+pgraft.initial_cluster = 'node1=http://127.0.0.1:7001,node2=http://127.0.0.1:7002,node3=http://127.0.0.1:7003'
+pgraft.listen_peer_urls = 'http://127.0.0.1:7001'
+pgraft.initial_advertise_peer_urls = 'http://127.0.0.1:7001'
+pgraft.listen_client_urls = 'http://127.0.0.1:2371'
+pgraft.advertise_client_urls = 'http://127.0.0.1:2371'
+pgraft.initial_cluster_state = 'new'
+pgraft.initial_cluster_token = 'tutorial-cluster'
+pgraft.data_dir = '/data/raft1'
 
 # Logging for debugging
 log_min_messages = info
@@ -124,10 +125,15 @@ port = 5434
 shared_preload_libraries = 'pgraft'
 
 # pgraft configuration
-pgraft.node_id = 2
-pgraft.address = '127.0.0.1'
-pgraft.port = 5434
-pgraft.cluster_name = 'tutorial_cluster'
+pgraft.name = 'node2'
+pgraft.initial_cluster = 'node1=http://127.0.0.1:7001,node2=http://127.0.0.1:7002,node3=http://127.0.0.1:7003'
+pgraft.listen_peer_urls = 'http://127.0.0.1:7002'
+pgraft.initial_advertise_peer_urls = 'http://127.0.0.1:7002'
+pgraft.listen_client_urls = 'http://127.0.0.1:2372'
+pgraft.advertise_client_urls = 'http://127.0.0.1:2372'
+pgraft.initial_cluster_state = 'new'
+pgraft.initial_cluster_token = 'tutorial-cluster'
+pgraft.data_dir = '/data/raft2'
 
 # Logging for debugging
 log_min_messages = info
@@ -149,10 +155,15 @@ port = 5435
 shared_preload_libraries = 'pgraft'
 
 # pgraft configuration
-pgraft.node_id = 3
-pgraft.address = '127.0.0.1'
-pgraft.port = 5435
-pgraft.cluster_name = 'tutorial_cluster'
+pgraft.name = 'node3'
+pgraft.initial_cluster = 'node1=http://127.0.0.1:7001,node2=http://127.0.0.1:7002,node3=http://127.0.0.1:7003'
+pgraft.listen_peer_urls = 'http://127.0.0.1:7003'
+pgraft.initial_advertise_peer_urls = 'http://127.0.0.1:7003'
+pgraft.listen_client_urls = 'http://127.0.0.1:2373'
+pgraft.advertise_client_urls = 'http://127.0.0.1:2373'
+pgraft.initial_cluster_state = 'new'
+pgraft.initial_cluster_token = 'tutorial-cluster'
+pgraft.data_dir = '/data/raft3'
 
 # Logging for debugging
 log_min_messages = info
@@ -175,71 +186,32 @@ log_lock_waits = on
 ps aux | grep postgres
 ```
 
-### Step 4: Initialize the Cluster
+### Step 4: Create the Extension
 
-Connect to each node and initialize pgraft:
+The cluster forms on its own as soon as the servers start: each node's
+pgraft background worker reads `pgraft.initial_cluster` and the nodes
+elect a leader. There is no SQL step to initialize raft or to add the
+initial members.
 
-```bash
-# Connect to Node 1
-psql -h 127.0.0.1 -p 5433 -U postgres
-
-# Create the extension (automatically initializes from postgresql.conf)
-CREATE EXTENSION IF NOT EXISTS pgraft;
-
-# Check the status
-SELECT pgraft_get_worker_state();
-SELECT * FROM pgraft_get_cluster_status();
-
-# Exit
-\q
-```
+To use the SQL functions, create the extension on each node:
 
 ```bash
-# Connect to Node 2
-psql -h 127.0.0.1 -p 5434 -U postgres
-
-# Create the extension (automatically initializes)
-CREATE EXTENSION IF NOT EXISTS pgraft;
-
-# Exit
-\q
+psql -h 127.0.0.1 -p 5433 -U postgres -c "CREATE EXTENSION IF NOT EXISTS pgraft;"
+psql -h 127.0.0.1 -p 5434 -U postgres -c "CREATE EXTENSION IF NOT EXISTS pgraft;"
+psql -h 127.0.0.1 -p 5435 -U postgres -c "CREATE EXTENSION IF NOT EXISTS pgraft;"
 ```
-
-```bash
-# Connect to Node 3
-psql -h 127.0.0.1 -p 5435 -U postgres
-
-# Create the extension (automatically initializes)
-CREATE EXTENSION IF NOT EXISTS pgraft;
-
-# Exit
-\q
-```
-
-!!! success "Automatic Initialization"
-    The extension automatically initializes using the `initial_cluster` configuration from `postgresql.conf`. Nodes are discovered and added automatically based on this setting.
 
 ### Step 5: Verify Cluster Formation
 
-Check the cluster status to verify all nodes have joined:
-
 ```bash
-# Connect to Node 1 (should be the initial leader)
 psql -h 127.0.0.1 -p 5433 -U postgres
+```
 
-# Add Node 2 to the cluster
-SELECT pgraft_add_node(2, '127.0.0.1', 5434);
-
-# Add Node 3 to the cluster
-SELECT pgraft_add_node(3, '127.0.0.1', 5435);
-
-# Verify cluster formation
-SELECT * FROM pgraft_get_nodes();
-SELECT * FROM pgraft_get_cluster_status();
-SELECT pgraft_is_leader();
-
-# Exit
-\q
+```sql
+-- All three members, as this node sees them
+SELECT * FROM pgraft.get_nodes();
+SELECT * FROM pgraft.get_cluster_status();
+SELECT pgraft.get_worker_state();
 ```
 
 ### Step 6: Verify Cluster Health
@@ -248,123 +220,123 @@ Check each node to ensure they're properly connected:
 
 ```bash
 # Check Node 1
-psql -h 127.0.0.1 -p 5433 -U postgres -c "SELECT pgraft_is_leader(), pgraft_get_term(), pgraft_get_leader();"
+psql -h 127.0.0.1 -p 5433 -U postgres -c "SELECT pgraft.is_leader(), pgraft.get_term(), pgraft.get_leader();"
 
 # Check Node 2
-psql -h 127.0.0.1 -p 5434 -U postgres -c "SELECT pgraft_is_leader(), pgraft_get_term(), pgraft_get_leader();"
+psql -h 127.0.0.1 -p 5434 -U postgres -c "SELECT pgraft.is_leader(), pgraft.get_term(), pgraft.get_leader();"
 
 # Check Node 3
-psql -h 127.0.0.1 -p 5435 -U postgres -c "SELECT pgraft_is_leader(), pgraft_get_term(), pgraft_get_leader();"
+psql -h 127.0.0.1 -p 5435 -U postgres -c "SELECT pgraft.is_leader(), pgraft.get_term(), pgraft.get_leader();"
 ```
 
 Expected output should show:
-- One node as leader (`pgraft_is_leader()` returns `true`)
+- One node as leader (`pgraft.is_leader()` returns `true`)
 - Same term number on all nodes
 - Same leader ID on all nodes
 
 ## Advanced Configuration
 
-### Performance Tuning
+### Raft Timing
 
-**Optimize for High Throughput:**
+`pgraft.election_timeout` and `pgraft.heartbeat_interval` control how
+quickly a failed leader is replaced. Raft counts time in 100 ms ticks,
+so use multiples of 100, and keep the election timeout about ten times
+the heartbeat interval. Both are read only when the server starts.
+
+**Low-latency network (the defaults):**
 
 ```ini
-# In postgresql.conf
-pgraft.heartbeat_interval = 500  # Faster heartbeats
-pgraft.election_timeout = 3000   # Faster elections
-pgraft.worker_interval = 100     # More frequent processing
-
-# PostgreSQL settings
-shared_buffers = 256MB
-effective_cache_size = 1GB
-work_mem = 4MB
-maintenance_work_mem = 64MB
+pgraft.heartbeat_interval = 100
+pgraft.election_timeout = 1000
 ```
 
-**Optimize for Low Latency:**
+**Higher-latency network:**
 
 ```ini
-# In postgresql.conf
-pgraft.heartbeat_interval = 1000  # Standard heartbeats
-pgraft.election_timeout = 5000    # Standard elections
-pgraft.worker_interval = 50       # Very frequent processing
-
-# PostgreSQL settings
-synchronous_commit = on
-fsync = on
-wal_sync_method = fdatasync
+pgraft.heartbeat_interval = 300
+pgraft.election_timeout = 3000
 ```
 
 ### Security Configuration
 
-**Enable SSL/TLS:**
+pgraft does not implement TLS: raft traffic between nodes is
+unencrypted, and the `pgraft.*` TLS settings are accepted but ignored.
+PostgreSQL's own `ssl` settings protect client connections only, not
+raft traffic. Peers authenticate each other with
+`pgraft.initial_cluster_token`, so choose a token that is hard to guess
+and keep it the same on every node.
 
-```ini
-# In postgresql.conf
-ssl = on
-ssl_cert_file = 'server.crt'
-ssl_key_file = 'server.key'
-ssl_ca_file = 'ca.crt'
-
-# pgraft will automatically use SSL for inter-node communication
-```
-
-**Network Security:**
+Allow the raft peer ports only from the cluster's own nodes. On a real
+deployment, with each node on its own host, that looks like:
 
 ```bash
-# Configure firewall (example for iptables)
-sudo iptables -A INPUT -p tcp --dport 5433 -s 127.0.0.1 -j ACCEPT
-sudo iptables -A INPUT -p tcp --dport 5434 -s 127.0.0.1 -j ACCEPT
-sudo iptables -A INPUT -p tcp --dport 5435 -s 127.0.0.1 -j ACCEPT
-sudo iptables -A INPUT -p tcp --dport 5433 -j DROP
-sudo iptables -A INPUT -p tcp --dport 5434 -j DROP
-sudo iptables -A INPUT -p tcp --dport 5435 -j DROP
+# Example for iptables: accept raft traffic from the other nodes only
+sudo iptables -A INPUT -p tcp --dport 7001 -s 10.0.0.1 -j ACCEPT
+sudo iptables -A INPUT -p tcp --dport 7001 -s 10.0.0.2 -j ACCEPT
+sudo iptables -A INPUT -p tcp --dport 7001 -s 10.0.0.3 -j ACCEPT
+sudo iptables -A INPUT -p tcp --dport 7001 -j DROP
 ```
 
 ## Cluster Operations
 
 ### Adding a New Node
 
+A node added to a running cluster starts with
+`pgraft.initial_cluster_state = 'existing'` and is added with
+`pgraft.add_node()` on the leader.
+
 1. **Prepare the new node:**
 ```bash
-# Create data directory
-mkdir -p /data/node4
-
-# Initialize database
+mkdir -p /data/node4 /data/raft4
+chmod 700 /data/raft4
 /usr/local/pgsql.17/bin/initdb -D /data/node4
-
-# Configure postgresql.conf
-# (similar to other nodes but with node_id=4, port=5436)
 ```
 
-2. **Start the new node:**
+Configure `/data/node4/postgresql.conf` like the other nodes, with
+`port = 5436` and:
+
+```ini
+pgraft.name = 'node4'
+pgraft.initial_cluster = 'node1=http://127.0.0.1:7001,node2=http://127.0.0.1:7002,node3=http://127.0.0.1:7003,node4=http://127.0.0.1:7004'
+pgraft.listen_peer_urls = 'http://127.0.0.1:7004'
+pgraft.initial_advertise_peer_urls = 'http://127.0.0.1:7004'
+pgraft.listen_client_urls = 'http://127.0.0.1:2374'
+pgraft.advertise_client_urls = 'http://127.0.0.1:2374'
+pgraft.initial_cluster_state = 'existing'
+pgraft.initial_cluster_token = 'tutorial-cluster'
+pgraft.data_dir = '/data/raft4'
+```
+
+The new member is appended to the end of `pgraft.initial_cluster`, so
+its raft ID is 4 and the existing members keep theirs.
+
+2. **Add it on the leader**, giving its raft ID, host and raft peer port
+(7004, not the PostgreSQL port 5436):
+```sql
+-- Connect to the leader (check with SELECT pgraft.is_leader();)
+SELECT pgraft.add_node(4, '127.0.0.1', 7004);
+```
+
+3. **Start the new node and create the extension:**
 ```bash
 /usr/local/pgsql.17/bin/pg_ctl -D /data/node4 -l /data/node4/logfile start
+psql -h 127.0.0.1 -p 5436 -U postgres -c "CREATE EXTENSION IF NOT EXISTS pgraft;"
+psql -h 127.0.0.1 -p 5436 -U postgres -c "SELECT * FROM pgraft.get_nodes();"
 ```
 
-3. **Add to cluster:**
-```sql
--- Connect to any existing node
-psql -h 127.0.0.1 -p 5433 -U postgres
-
--- Add the new node
-SELECT pgraft_add_node(4, '127.0.0.1', 5436);
-
--- Verify
-SELECT * FROM pgraft_get_nodes();
-```
+4. **Keep the configuration consistent:** append
+`node4=http://127.0.0.1:7004` to `pgraft.initial_cluster` on nodes 1
+to 3 as well.
 
 ### Removing a Node
 
 ```sql
--- Connect to any node
-psql -h 127.0.0.1 -p 5433 -U postgres
-
+-- Connect to the leader
 -- Remove the node
-SELECT pgraft_remove_node(4);
+SELECT pgraft.remove_node(4);
 
 -- Verify
-SELECT * FROM pgraft_get_nodes();
+SELECT * FROM pgraft.get_nodes();
 ```
 
 ### Leader Election Testing
@@ -373,14 +345,14 @@ Test automatic leader election by stopping the current leader:
 
 ```bash
 # Find the current leader
-psql -h 127.0.0.1 -p 5433 -U postgres -c "SELECT pgraft_is_leader(), pgraft_get_leader();"
+psql -h 127.0.0.1 -p 5433 -U postgres -c "SELECT pgraft.is_leader(), pgraft.get_leader();"
 
 # Stop the leader (replace with actual port)
 /usr/local/pgsql.17/bin/pg_ctl -D /data/node1 stop
 
 # Wait a few seconds, then check remaining nodes
-psql -h 127.0.0.1 -p 5434 -U postgres -c "SELECT pgraft_is_leader(), pgraft_get_term();"
-psql -h 127.0.0.1 -p 5435 -U postgres -c "SELECT pgraft_is_leader(), pgraft_get_term();"
+psql -h 127.0.0.1 -p 5434 -U postgres -c "SELECT pgraft.is_leader(), pgraft.get_term();"
+psql -h 127.0.0.1 -p 5435 -U postgres -c "SELECT pgraft.is_leader(), pgraft.get_term();"
 
 # One should now be the leader with a higher term
 
@@ -419,7 +391,7 @@ Create a monitoring script:
 # monitor_cluster.sh
 
 NODES=(5433 5434 5435)
-CLUSTER_NAME="tutorial_cluster"
+CLUSTER_NAME="tutorial-cluster"
 
 echo "=== pgraft Cluster Health Check ==="
 echo "Cluster: $CLUSTER_NAME"
@@ -436,9 +408,9 @@ for port in "${NODES[@]}"; do
         # Check pgraft status
         STATUS=$(psql -h 127.0.0.1 -p $port -U postgres -t -c "
             SELECT 
-                CASE WHEN pgraft_is_leader() THEN 'LEADER' ELSE 'FOLLOWER' END,
-                pgraft_get_term(),
-                pgraft_get_leader()
+                CASE WHEN pgraft.is_leader() THEN 'LEADER' ELSE 'FOLLOWER' END,
+                pgraft.get_term(),
+                pgraft.get_leader()
         " 2>/dev/null)
         
         if [ $? -eq 0 ]; then
@@ -456,7 +428,7 @@ done
 echo "--- Cluster Consistency ---"
 LEADERS=$(for port in "${NODES[@]}"; do
     if pg_isready -h 127.0.0.1 -p $port > /dev/null 2>&1; then
-        psql -h 127.0.0.1 -p $port -U postgres -t -c "SELECT pgraft_is_leader()::text" 2>/dev/null
+        psql -h 127.0.0.1 -p $port -U postgres -t -c "SELECT pgraft.is_leader()::text" 2>/dev/null
     fi
 done | grep -c true)
 
@@ -486,14 +458,14 @@ Create a backup script that coordinates with the cluster:
 
 BACKUP_DIR="/backups/pgraft"
 DATE=$(date +%Y%m%d_%H%M%S)
-CLUSTER_NAME="tutorial_cluster"
+CLUSTER_NAME="tutorial-cluster"
 
 # Create backup directory
 mkdir -p $BACKUP_DIR
 
 # Find the current leader
 LEADER_PORT=$(for port in 5433 5434 5435; do
-    if psql -h 127.0.0.1 -p $port -U postgres -t -c "SELECT pgraft_is_leader()" 2>/dev/null | grep -q true; then
+    if psql -h 127.0.0.1 -p $port -U postgres -t -c "SELECT pgraft.is_leader()" 2>/dev/null | grep -q true; then
         echo $port
         break
     fi
@@ -552,7 +524,7 @@ for port in 5433 5434 5435; do
                 messages_processed,
                 heartbeats_sent,
                 elections_triggered
-            FROM pgraft_get_cluster_status();
+            FROM pgraft.get_cluster_status();
         " 2>/dev/null
         
         # Get log statistics
@@ -566,7 +538,7 @@ for port in 5433 5434 5435; do
                 committed,
                 applied,
                 errors
-            FROM pgraft_log_get_stats();
+            FROM pgraft.log_get_stats();
         " 2>/dev/null
         
         echo ""
@@ -588,13 +560,13 @@ ERROR: extension "pgraft" is not available
 **Solutions:**
 ```bash
 # Check if extension is installed
-ls -la /usr/local/pgsql.17/lib/pgraft*
+ls -la $(/usr/local/pgsql.17/bin/pg_config --pkglibdir)/pgraft*
 
 # Rebuild and reinstall
 cd /path/to/pgraft
 make clean
-make
-sudo make install
+make PG_CONFIG=/usr/local/pgsql.17/bin/pg_config
+sudo make install PG_CONFIG=/usr/local/pgsql.17/bin/pg_config
 
 # Check shared_preload_libraries
 psql -c "SHOW shared_preload_libraries;"
@@ -604,7 +576,7 @@ psql -c "SHOW shared_preload_libraries;"
 
 **Symptoms:**
 ```sql
-SELECT pgraft_get_worker_state();
+SELECT pgraft.get_worker_state();
 -- Returns: "STOPPED"
 ```
 
@@ -622,29 +594,30 @@ grep shared_preload_libraries /data/node1/postgresql.conf
 
 #### 3. Network Connectivity Issues
 
-**Symptoms:**
-```
-pgraft: WARNING - Failed to connect to peer 2 at 127.0.0.1:5434
-```
+**Symptoms:** no leader is elected, and the server log shows pgraft
+failing to reach a peer.
 
 **Solutions:**
 ```bash
-# Test network connectivity
-telnet 127.0.0.1 5434
+# Test connectivity to node 2's raft peer port (not its PostgreSQL port)
+nc -zv 127.0.0.1 7002
 
 # Check firewall
 sudo iptables -L
 
-# Verify port configuration
-netstat -tlnp | grep 543
+# Check that each node's raft peer listener is up
+netstat -tln | grep 700
 ```
+
+Also check that `pgraft.initial_cluster` and
+`pgraft.initial_cluster_token` are identical on every node.
 
 #### 4. Split-Brain Scenario
 
 **Symptoms:**
 ```sql
 -- Multiple nodes think they're leader
-SELECT pgraft_is_leader() FROM (SELECT 5433 as port UNION SELECT 5434 UNION SELECT 5435) ports;
+SELECT pgraft.is_leader() FROM (SELECT 5433 as port UNION SELECT 5434 UNION SELECT 5435) ports;
 -- Returns multiple true values
 ```
 
@@ -671,14 +644,14 @@ Enable debug mode for troubleshooting:
 
 ```sql
 -- Enable debug logging
-SELECT pgraft_set_debug(true);
+SELECT pgraft.set_debug(true);
 
 -- Perform operations and check logs
-SELECT pgraft_get_worker_state();
-SELECT * FROM pgraft_get_queue_status();
+SELECT pgraft.get_worker_state();
+SELECT * FROM pgraft.get_queue_status();
 
 -- Disable debug logging
-SELECT pgraft_set_debug(false);
+SELECT pgraft.set_debug(false);
 ```
 
 ### Log Analysis

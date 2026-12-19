@@ -3,6 +3,8 @@
 #include "utils/builtins.h"
 #include "utils/timestamp.h"
 #include "miscadmin.h"
+#include "storage/latch.h"
+#include "utils/wait_event.h"
 #include "storage/proc.h"
 #include "access/tupdesc.h"
 #include "funcapi.h"
@@ -23,47 +25,84 @@ PG_FUNCTION_INFO_V1(pgraft_kv_get_stats_table);
 PG_FUNCTION_INFO_V1(pgraft_kv_compact_sql);
 PG_FUNCTION_INFO_V1(pgraft_kv_reset_sql);
 
-/* Helper function to replicate KV operations through Raft */
-static int
+/* How long pgraft.kv_put()/kv_delete() wait for their entry to be applied. */
+#define PGRAFT_KV_WAIT_TIMEOUT_MS	10000
+#define PGRAFT_KV_WAIT_POLL_MS		10
+
+/* Outcome of a replicated key/value operation */
+typedef enum
+{
+	KV_OUTCOME_APPLIED,			/* committed and applied on this node */
+	KV_OUTCOME_FAILED,			/* the worker could not propose it */
+	KV_OUTCOME_UNKNOWN			/* not confirmed before the timeout */
+} kv_outcome;
+
+/*
+ * Replicate a KV operation through Raft and wait for its outcome.
+ *
+ * The operation is queued for the background worker under a client id that
+ * is unique to this call.  The worker records in the command status buffer
+ * whether it could propose the entry, and marks the command applied once the
+ * entry has been committed and applied to this node's store.  Returning as
+ * soon as the command was queued, as this used to, reported success for
+ * writes that never happened.
+ */
+static kv_outcome
 replicate_kv_operation(pgraft_kv_op_type_t op_type, const char *key, const char *value)
 {
-	char json_data[2048];
-	int result;
-	char *client_id;
-	
-	/* Create client ID */
-	client_id = psprintf("pg_%d", MyProcPid);
-	
-	/* Create JSON using json-c library */
-	if (pgraft_json_create_kv_operation(op_type, key, value, client_id, json_data, sizeof(json_data)) != 0) {
-		elog(ERROR, "pgraft_kv: failed to create JSON for KV operation");
-		pfree(client_id);
-		return -1;
+	static uint64 call_counter = 0;
+	char		client_id[64];
+	pgraft_command_t cmd;
+	TimestampTz deadline;
+
+	snprintf(client_id, sizeof(client_id), "pg_%d_" UINT64_FORMAT,
+			 MyProcPid, ++call_counter);
+
+	/* Raises ERROR if this node is not the leader or the queue is full. */
+	if (pgraft_kv_queue_operation(op_type, key, value, client_id) != 0)
+		return KV_OUTCOME_FAILED;
+
+	deadline = TimestampTzPlusMilliseconds(GetCurrentTimestamp(),
+										   PGRAFT_KV_WAIT_TIMEOUT_MS);
+	for (;;)
+	{
+		CHECK_FOR_INTERRUPTS();
+
+		if (pgraft_find_command_by_client_id(client_id, &cmd))
+		{
+			if (cmd.status == COMMAND_STATUS_APPLIED)
+				return KV_OUTCOME_APPLIED;
+			if (cmd.status == COMMAND_STATUS_FAILED)
+			{
+				ereport(WARNING,
+						(errmsg("pgraft_kv: operation on key \"%s\" failed: %s",
+								key, cmd.error_message)));
+				return KV_OUTCOME_FAILED;
+			}
+		}
+
+		if (GetCurrentTimestamp() >= deadline)
+		{
+			ereport(WARNING,
+					(errmsg("pgraft_kv: operation on key \"%s\" was not confirmed within %d ms",
+							key, PGRAFT_KV_WAIT_TIMEOUT_MS),
+					 errdetail("It may still be committed later."),
+					 errhint("Check pgraft.command_status for client_id \"%s\".",
+							 client_id)));
+			return KV_OUTCOME_UNKNOWN;
+		}
+
+		(void) WaitLatch(MyLatch,
+						 WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+						 PGRAFT_KV_WAIT_POLL_MS,
+						 pgraft_wait_event_kv_apply());
+		ResetLatch(MyLatch);
 	}
-	
-	/* Replicate through Raft using the correct function */
-	if (op_type == PGRAFT_KV_PUT) {
-		result = pgraft_kv_replicate_put(key, value, client_id);
-	} else if (op_type == PGRAFT_KV_DELETE) {
-		result = pgraft_kv_replicate_delete(key, client_id);
-	} else {
-		elog(ERROR, "pgraft_kv: unsupported operation type: %d", op_type);
-		pfree(client_id);
-		return -1;
-	}
-	if (result != 0) {
-		elog(WARNING, "pgraft_kv: failed to replicate operation (error: %d)", result);
-		pfree(client_id);
-		return -1;
-	}
-	
-	pfree(client_id);
-	return 0;
 }
 
 /*
  * PUT operation - store a key/value pair
- * Usage: SELECT pgraft_kv_put('mykey', 'myvalue');
+ * Usage: SELECT pgraft.kv_put('mykey', 'myvalue');
  */
 Datum
 pgraft_kv_put_sql(PG_FUNCTION_ARGS)
@@ -72,7 +111,7 @@ pgraft_kv_put_sql(PG_FUNCTION_ARGS)
 	text *value_text;
 	char *key;
 	char *value;
-	int result;
+	kv_outcome outcome;
 	
 	/* Handle NULL values properly - check before getting arguments */
 	if (PG_ARGISNULL(0)) {
@@ -92,7 +131,7 @@ pgraft_kv_put_sql(PG_FUNCTION_ARGS)
 	key = text_to_cstring(key_text);
 	value = text_to_cstring(value_text);
 	
-	elog(INFO, "pgraft_kv: PUT operation: key='%s', value='%s'", key, value);
+	elog(DEBUG1, "pgraft_kv: PUT operation: key='%s'", key);
 	
 	/* Validate inputs with comprehensive error checking */
 	if (strlen(key) == 0) {
@@ -111,23 +150,26 @@ pgraft_kv_put_sql(PG_FUNCTION_ARGS)
 	}
 	
 	/* Check for invalid characters in key */
-	if (strpbrk(key, "\0\r\n\t")) {
+	if (strpbrk(key, "\r\n\t")) {
 		elog(WARNING, "pgraft_kv: key contains invalid characters (null, newline, tab, or carriage return)");
 		PG_RETURN_BOOL(false);
 	}
 	
 	/* Replicate the operation */
-	result = replicate_kv_operation(PGRAFT_KV_PUT, key, value);
+	outcome = replicate_kv_operation(PGRAFT_KV_PUT, key, value);
 	
 	pfree(key);
 	pfree(value);
 	
-	PG_RETURN_BOOL(result == 0);
+	/* NULL: queued, but the outcome is not known yet */
+	if (outcome == KV_OUTCOME_UNKNOWN)
+		PG_RETURN_NULL();
+	PG_RETURN_BOOL(outcome == KV_OUTCOME_APPLIED);
 }
 
 /*
  * GET operation - retrieve value for a key
- * Usage: SELECT pgraft_kv_get('mykey');
+ * Usage: SELECT pgraft.kv_get('mykey');
  */
 Datum
 pgraft_kv_get_sql(PG_FUNCTION_ARGS)
@@ -148,7 +190,7 @@ pgraft_kv_get_sql(PG_FUNCTION_ARGS)
 	key_text = PG_GETARG_TEXT_PP(0);
 	key = text_to_cstring(key_text);
 	
-	elog(INFO, "pgraft_kv: GET operation: key='%s'", key);
+	elog(DEBUG1, "pgraft_kv: GET operation: key='%s'", key);
 	
 	/* Validate inputs */
 	if (strlen(key) == 0) {
@@ -170,14 +212,14 @@ pgraft_kv_get_sql(PG_FUNCTION_ARGS)
 
 /*
  * DELETE operation - delete a key
- * Usage: SELECT pgraft_kv_delete('mykey');
+ * Usage: SELECT pgraft.kv_delete('mykey');
  */
 Datum
 pgraft_kv_delete_sql(PG_FUNCTION_ARGS)
 {
 	text *key_text;
 	char *key;
-	int result;
+	kv_outcome outcome;
 	
 	/* Handle NULL values properly - check before getting arguments */
 	if (PG_ARGISNULL(0)) {
@@ -189,7 +231,7 @@ pgraft_kv_delete_sql(PG_FUNCTION_ARGS)
 	key_text = PG_GETARG_TEXT_PP(0);
 	key = text_to_cstring(key_text);
 	
-	elog(INFO, "pgraft_kv: DELETE operation: key='%s'", key);
+	elog(DEBUG1, "pgraft_kv: DELETE operation: key='%s'", key);
 	
 	/* Validate inputs with comprehensive error checking */
 	if (strlen(key) == 0) {
@@ -203,22 +245,25 @@ pgraft_kv_delete_sql(PG_FUNCTION_ARGS)
 	}
 	
 	/* Check for invalid characters in key */
-	if (strpbrk(key, "\0\r\n\t")) {
+	if (strpbrk(key, "\r\n\t")) {
 		elog(WARNING, "pgraft_kv: key contains invalid characters (null, newline, tab, or carriage return)");
 		PG_RETURN_BOOL(false);
 	}
 	
 	/* Replicate the operation */
-	result = replicate_kv_operation(PGRAFT_KV_DELETE, key, NULL);
+	outcome = replicate_kv_operation(PGRAFT_KV_DELETE, key, NULL);
 	
 	pfree(key);
 	
-	PG_RETURN_BOOL(result == 0);
+	/* NULL: queued, but the outcome is not known yet */
+	if (outcome == KV_OUTCOME_UNKNOWN)
+		PG_RETURN_NULL();
+	PG_RETURN_BOOL(outcome == KV_OUTCOME_APPLIED);
 }
 
 /*
  * EXISTS operation - check if key exists
- * Usage: SELECT pgraft_kv_exists('mykey');
+ * Usage: SELECT pgraft.kv_exists('mykey');
  */
 Datum
 pgraft_kv_exists_sql(PG_FUNCTION_ARGS)
@@ -237,7 +282,7 @@ pgraft_kv_exists_sql(PG_FUNCTION_ARGS)
 	key_text = PG_GETARG_TEXT_PP(0);
 	key = text_to_cstring(key_text);
 	
-	elog(INFO, "pgraft_kv: EXISTS operation: key='%s'", key);
+	elog(DEBUG1, "pgraft_kv: EXISTS operation: key='%s'", key);
 	
 	/* Validate inputs */
 	if (strlen(key) == 0) {
@@ -255,33 +300,28 @@ pgraft_kv_exists_sql(PG_FUNCTION_ARGS)
 
 /*
  * LIST_KEYS operation - list all keys as JSON array
- * Usage: SELECT pgraft_kv_list_keys();
+ * Usage: SELECT pgraft.kv_list_keys();
  */
 Datum
 pgraft_kv_list_keys_sql(PG_FUNCTION_ARGS)
 {
-	char keys_json[8192];
+	elog(DEBUG1, "pgraft_kv: LIST_KEYS operation");
 	
-	elog(INFO, "pgraft_kv: LIST_KEYS operation");
-	
-	/* Get keys as JSON */
-	pgraft_kv_list_keys(keys_json, sizeof(keys_json));
-	
-	PG_RETURN_TEXT_P(cstring_to_text(keys_json));
+	PG_RETURN_TEXT_P(cstring_to_text(pgraft_kv_list_keys()));
 }
 
 /*
  * Get key/value store statistics as JSON
- * Usage: SELECT pgraft_kv_stats();
+ * Usage: SELECT pgraft.kv_stats();
  */
 Datum
 pgraft_kv_stats_sql(PG_FUNCTION_ARGS)
 {
-	pgraft_kv_store_t stats;
+	pgraft_kv_counters_t stats;
 	char stats_json[2048];
 	int result;
 	
-	elog(INFO, "pgraft_kv: STATS operation");
+	elog(DEBUG1, "pgraft_kv: STATS operation");
 	
 	/* Get statistics */
 	result = pgraft_kv_get_stats(&stats);
@@ -301,47 +341,37 @@ pgraft_kv_stats_sql(PG_FUNCTION_ARGS)
 
 /*
  * Get key/value store statistics as table
- * Usage: SELECT * FROM pgraft_kv_get_stats();
+ * Usage: SELECT * FROM pgraft.kv_get_stats();
  */
 Datum
 pgraft_kv_get_stats_table(PG_FUNCTION_ARGS)
 {
-	pgraft_kv_store_t *store;
+	pgraft_kv_counters_t stats;
 	TupleDesc tupdesc;
 	Datum values[8];
 	bool nulls[8] = {false};
 	HeapTuple tuple;
-	int active_entries = 0, deleted_entries = 0;
-	
-	/* Get the store */
-	store = pgraft_kv_get_store();
-	if (!store) {
+
+	/* A consistent snapshot of the counters, taken under the store lock. */
+	if (pgraft_kv_get_stats(&stats) != 0) {
 		elog(ERROR, "pgraft_kv: key/value store not initialized");
 		PG_RETURN_NULL();
 	}
-	
+
 	/* Build tuple descriptor */
 	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
 		elog(ERROR, "pgraft_kv: return type must be a row type");
-	
-	/* Calculate active vs deleted entries */
-	for (int i = 0; i < store->num_entries; i++) {
-		if (store->entries[i].deleted)
-			deleted_entries++;
-		else
-			active_entries++;
-	}
-	
+
 	/* Prepare values */
-	values[0] = Int32GetDatum(store->num_entries);
-	values[1] = Int64GetDatum(store->total_operations);
-	values[2] = Int64GetDatum(store->last_applied_index);
-	values[3] = Int64GetDatum(store->puts);
-	values[4] = Int64GetDatum(store->deletes);
-	values[5] = Int64GetDatum(store->gets);
-	values[6] = Int32GetDatum(active_entries);
-	values[7] = Int32GetDatum(deleted_entries);
-	
+	values[0] = Int32GetDatum(stats.num_entries);
+	values[1] = Int64GetDatum(stats.total_operations);
+	values[2] = Int64GetDatum(stats.last_applied_index);
+	values[3] = Int64GetDatum(stats.puts);
+	values[4] = Int64GetDatum(stats.deletes);
+	values[5] = Int64GetDatum(stats.gets);
+	values[6] = Int32GetDatum(stats.active_entries);
+	values[7] = Int32GetDatum(stats.deleted_entries);
+
 	/* Build and return tuple */
 	tuple = heap_form_tuple(tupdesc, values, nulls);
 	PG_RETURN_DATUM(HeapTupleGetDatum(tuple));
@@ -349,30 +379,34 @@ pgraft_kv_get_stats_table(PG_FUNCTION_ARGS)
 
 /*
  * COMPACT operation - remove deleted entries and optimize storage
- * Usage: SELECT pgraft_kv_compact();
+ * Usage: SELECT pgraft.kv_compact();
  */
 Datum
 pgraft_kv_compact_sql(PG_FUNCTION_ARGS)
 {
-	elog(INFO, "pgraft_kv: COMPACT operation");
+	elog(DEBUG1, "pgraft_kv: COMPACT operation");
 	
 	/* Perform compaction */
 	pgraft_kv_compact();
-	
-	PG_RETURN_TEXT_P(cstring_to_text("Key/value store compacted successfully"));
+
+	PG_RETURN_BOOL(true);
 }
 
 /*
  * RESET operation - clear all key/value pairs
- * Usage: SELECT pgraft_kv_reset();
+ * Usage: SELECT pgraft.kv_reset();
  */
 Datum
 pgraft_kv_reset_sql(PG_FUNCTION_ARGS)
 {
-	elog(INFO, "pgraft_kv: RESET operation");
+	/*
+	 * kv_reset() clears only this node's copy and applied index without going
+	 * through raft, so it is refused while raft is running here.
+	 */
+	pgraft_kv_check_local_write_allowed("pgraft.kv_reset()");
 	
 	/* Perform reset */
 	pgraft_kv_reset();
-	
-	PG_RETURN_TEXT_P(cstring_to_text("Key/value store reset successfully"));
+
+	PG_RETURN_BOOL(true);
 }
