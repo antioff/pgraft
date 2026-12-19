@@ -72,7 +72,7 @@ cd ~/claude-desktop/git/RPM/pgraft
    апстрима (без `.git`), `git commit`, `git tag v<версия>`.
 2. `git switch main && git merge upstream`, разрешить конфликты с нашими
    правками, `gear-store-tags -ac`.
-2а. `cd pgraft/src && rm -rf vendor && GOTOOLCHAIN=local go mod tidy && GOTOOLCHAIN=local go mod vendor`, коммит.
+2а. При конфликте в `pgraft/src/go.mod` взять версию апстрима (`git checkout --theirs pgraft/src/go.mod`). `cd pgraft/src && rm -rf vendor && GOTOOLCHAIN=local go mod tidy && GOTOOLCHAIN=local go mod vendor`, коммит.
 3. В spec `Version`, `Release: alt1`, `add_changelog -e "- <версия>" pgraft.spec`.
 4. `gear-commit`, `../build-gear.sh pgraft`.
 
@@ -86,4 +86,3 @@ cd ~/claude-desktop/git/RPM/pgraft
   они в репозитории; обновляются `update-sources.sh` (go mod vendor).
 - json-c и libpq: системные.
 
-Апстрим уже выпустил v2.0 (у нас 1.0.0): `./update-sources.sh -r v2.0`.
