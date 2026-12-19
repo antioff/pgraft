@@ -11,8 +11,8 @@
 
 Name:           %PG_VER-%sname
 Summary:        Raft consensus extension for PostgreSQL %PG_VER
-Version:        1.0.0
-Release:        alt2
+Version:        2.0
+Release:        alt1
 Packager:       antioff <nobody@altlinux.org>
 License:        MIT
 URL:            https://github.com/pgelephant/pgraft
@@ -64,6 +64,9 @@ install -d -m 700 %buildroot%_sharedstatedir/%sname
 %attr(700,postgres,postgres) %dir %_sharedstatedir/%sname
 
 %changelog
+* Sat Dec 19 2026 antioff <nobody@altlinux.org> 2.0-alt1
+- v2.0 (adds pgraft--1.0--2.0.sql: ALTER EXTENSION pgraft UPDATE)
+
 * Fri Dec 18 2026 antioff <nobody@altlinux.org> 1.0.0-alt2
 - p11 only; offline Go build from vendor (GOPROXY=off, GOTOOLCHAIN=local)
 - variants: postgresql17, postgresql18, postgresql18-1C, postgrespro-1c-18
