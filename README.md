@@ -1,4 +1,4 @@
-# pgraft: gear-репозиторий для ALT Linux p11 (AfLinux)
+# pgraft: gear-репозиторий для ALT Linux p11 (AltLinux)
 
 pgraft (github.com/pgElephant/pgraft): расширение PostgreSQL с консенсусом
 Raft (etcd-io/raft, на Go) для выбора лидера и защиты от split-brain;
